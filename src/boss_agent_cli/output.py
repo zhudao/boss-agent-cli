@@ -178,13 +178,41 @@ def _redact_sensitive(
 
 #: URL 的 userinfo 口令（`scheme://user:password@host`）：没有 `key=value` 形态，
 #: 键名规则与上面的文本规则都不命中，带 Basic Auth 的代理地址会把口令原样回显
-#: 进信封（Issue #1779）。口令段不含 `/`，所以 `http://host:8080/a@b` 不会误伤。
-_URL_USERINFO_PASSWORD = re.compile(r"(?P<prefix>[A-Za-z][A-Za-z0-9+.\-]*://[^\s/@:]*:)[^\s/@]+(?=@)")
+#: 进信封（Issue #1779）。口令里可能出现未编码的 `@` / `/`，因此先取候选项再用
+#: 最后一个 `@` 切出主机，并要求主机像域名 / `host:port` / localhost / IPv6，
+#: 这样 `http://host:8080/a@b` 的路径 `@` 不会被当成 userinfo（Issue #3265）。
+_URL_USERINFO = re.compile(r"(?P<prefix>[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]*:)(?P<userinfo>[^\s]*)")
+_HOST_AFTER_USERINFO = re.compile(
+	r"(?:(?:[A-Za-z0-9][A-Za-z0-9\-]*\.)+[A-Za-z0-9\-]+(?::\d+)?"
+	r"|[A-Za-z0-9][A-Za-z0-9\-]*:\d+"
+	r"|localhost(?::\d+)?"
+	r"|\[[0-9A-Fa-f:]+\](?::\d+)?)(?![\w.\-:])"
+)
+# 简单口令沿用原有宽松主机口径（如 https://user:pass@host/p）；只有口令本身
+# 含 @ / / 时才要求上面的严格主机，避免把 URL 路径里的 @ 当成 userinfo。
+_LOOSE_HOST_AFTER_USERINFO = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]*(?::\d+)?(?![\w.\-:])")
+
+
+def _redact_url_userinfo(match: re.Match[str]) -> str:
+	userinfo = match.group("userinfo")
+	at = userinfo.rfind("@")
+	if at <= 0:
+		return match.group(0)
+	password, host = userinfo[:at], userinfo[at + 1:]
+	if "/" in password or "@" in password:
+		# 多 @ 的单标签主机仍按 userinfo 处理；含 / 时必须能确认是域名 / 端口。
+		if _HOST_AFTER_USERINFO.match(host) is None and not (
+			"@" in password and _LOOSE_HOST_AFTER_USERINFO.match(host)
+		):
+			return match.group(0)
+	elif _LOOSE_HOST_AFTER_USERINFO.match(host) is None:
+		return match.group(0)
+	return f"{match.group('prefix')}{_REDACTED}@{host}"
 
 
 def redact_sensitive_text(message: str) -> str:
 	"""Redact credential-like values embedded in free-form text."""
-	redacted = _URL_USERINFO_PASSWORD.sub(rf"\g<prefix>{_REDACTED}", message)
+	redacted = _URL_USERINFO.sub(_redact_url_userinfo, message)
 	for pattern in _SENSITIVE_TEXT_PATTERNS:
 		redacted = pattern.sub(r"\g<key>\g<quote>\g<sep>[REDACTED]", redacted)
 	return redacted
@@ -192,9 +220,21 @@ def redact_sensitive_text(message: str) -> str:
 
 #: ``json.dumps`` 对整数做十进制转换时受 ``sys.get_int_max_str_digits()`` 限制
 #: （Python 3.11+ 默认 4300 位）。bit_length <= 14284 的整数一定小于
-#: ``2**14284 < 10**4300``，最多 4300 位；bit_length 14285 起就可能已是 4301 位
-#: （``10**4300``），转换会抛 ValueError。用位长度估算避免真的去数位数。
+#: ``2**14284 < 10**4300``，最多 4300 位；bit_length 14285 起可能已是 4301 位，
+#: 但也可能是合法的 4300 位整数（``10**4300 - 1``）。快路径先放行，超过阈值
+#: 时实际调用 ``str()`` 判定，不能静默丢弃可序列化的值（Issue #3252）。
 _MAX_SAFE_INT_BITS = 14284
+
+
+def _json_safe_int(value: int) -> int | None:
+	"""保留可转成十进制文本的整数；只有实际转换失败时才归 null。"""
+	if value.bit_length() <= _MAX_SAFE_INT_BITS:
+		return value
+	try:
+		str(value)
+	except ValueError:
+		return None
+	return value
 
 
 def json_safe_value(value: Any) -> Any:
@@ -220,7 +260,7 @@ def json_safe_value(value: Any) -> Any:
 	if isinstance(value, bool) or value is None or isinstance(value, str):
 		return value
 	if isinstance(value, int):
-		return value if value.bit_length() <= _MAX_SAFE_INT_BITS else None
+		return _json_safe_int(value)
 	if isinstance(value, dict):
 		return {key: json_safe_value(item) for key, item in value.items()}
 	if isinstance(value, list):

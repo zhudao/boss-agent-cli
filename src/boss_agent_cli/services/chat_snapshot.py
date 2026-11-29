@@ -152,6 +152,15 @@ def save_snapshot_and_diff(
 			"new_unread": [],
 		}
 	prev_friends, baseline_complete = previous
+	# 旧基线没有 uid、只能用轮换的 security_id 做身份，而当前记录已经有 uid 时，
+	# 两侧没有可靠映射：不能把同一个人同时报成新增与消失（Issue #3288）。
+	# 两侧都是旧格式时仍沿用 security_id 回退兼容，不破坏历史数据。
+	if (
+		baseline_complete
+		and any("uid" not in item for item in prev_friends)
+		and any("uid" in item for item in merged)
+	):
+		baseline_complete = False
 
 	# 用稳定标识（uid 优先）做 key 对比；当前和基线记录显式写了 uid 却为空时
 	# 都不回退轮换令牌，否则同一联系人在基线里会多出一个无法被当前记录匹配的
@@ -159,20 +168,20 @@ def save_snapshot_and_diff(
 	# 仍由 _current_diff_identity 回退到 security_id 兼容旧格式。
 	curr_map = {_current_diff_identity(item): item for item in merged if _current_diff_identity(item)}
 	prev_map = {_current_diff_identity(item): item for item in prev_friends if _current_diff_identity(item)}
-	curr_ids = set(curr_map)
-	prev_ids = set(prev_map)
 
-	added = [curr_map[key] for key in (curr_ids - prev_ids)] if baseline_complete else []
-	# 不完整的采集只能证明“看到了谁”，不能证明“谁消失了”。
-	removed = [prev_map[key] for key in (prev_ids - curr_ids)] if current_complete else []
+	# 集合差按映射的插入顺序输出：字符串键的 set 迭代顺序随 PYTHONHASHSEED
+	# 变化，同一份数据在不同进程会得到不同的 added / removed / new_unread
+	# 行序，JSON 信封与 Markdown「已消失」表跟着抖动（Issue #3200）。
+	added = [curr_map[key] for key in curr_map if key not in prev_map] if baseline_complete else []
+	# 不完整的采集只能证明“看到了谁”，不能证明“谁消失了”；基线身份不可靠时同理。
+	removed = [prev_map[key] for key in prev_map if key not in curr_map] if current_complete and baseline_complete else []
 
-	# 新增未读：检测任何未读增量
-	new_unread = []
-	for key in (curr_ids & prev_ids):
-		prev_unread = _unread_count(prev_map[key])
-		curr_unread = _unread_count(curr_map[key])
-		if curr_unread > prev_unread:
-			new_unread.append(curr_map[key])
+	# 新增未读：检测任何未读增量（curr_map 顺序 = 快照 / 页内顺序）
+	new_unread = [
+		item
+		for key, item in curr_map.items()
+		if key in prev_map and _unread_count(item) > _unread_count(prev_map[key])
+	]
 
 	return {
 		"is_first": False,
@@ -261,11 +270,19 @@ def _merge_and_write(
 
 	merged = list(existing.values())
 
+	# 完整性只认跨天 diff 身份（Issue #3230）：显式写了 uid 却为空的观察行会留在
+	# 快照里供同日分页合并（#1791），但它既不能进 prev_map 也不能进 curr_map，
+	# 次日无法被当前记录匹配。带着这样的行宣称 complete 会让它们对应的联系人
+	# 在次日完整导出时被误报「新增」——与基线含丢弃行的口径一致（#2179）。
+	merged_diff_complete = all(_current_diff_identity(item) for item in merged)
+
 	# 快照本身保持 list 兼容旧读取方；完整性写在旁车文件里。完整采集覆盖当日
 	# 快照后可宣称完整；不完整采集只有在当日已有完整快照时才保持完整标记
 	# （此时仍覆盖先前完整列表的观察结果，#1852）。整份快照必须解析成功，
 	# 才能继续信任既有的完整性标记（#1912、#2179）。
-	stored_complete = replace or (today_complete and _read_complete_marker(snapshot_path))
+	stored_complete = replace or (
+		today_complete and merged_diff_complete and _read_complete_marker(snapshot_path)
+	)
 	# 快照与旁车文件是两次独立原子写：先落保守标记再写快照，最后写真实标记。
 	# 进程在两次写之间被杀时旁车文件保持 false，部分页快照不会被当成完整基线
 	# （Issue #1912 的崩溃窗口）。
@@ -301,6 +318,8 @@ def _load_snapshot_detailed(
 	返回 ``(条目, 是否丢弃)``。第一项为 ``None`` 表示整份快照不可用；
 	混合列表里缺身份（``contact_identity`` 为空）的条目被丢弃时第二项为
 	True——丢弃过的旧快照可能包含后来补齐身份的联系人，不能证明「新增」。
+	显式空 uid 的记录同样无法参与跨天 diff，一并按不完整基线处理
+	（Issue #3230）。
 	"""
 	# 快照目录里的 FIFO / 设备直接 open() 会永久阻塞（Issue #1730）：与当天
 	# 快照（#1698）同口径先按 lstat 判定类型。上一份快照只影响 diff 精度、
@@ -329,6 +348,11 @@ def _load_snapshot_detailed(
 	# 「可用」与 _merge_and_write 同口径：必须带 identity，无身份字段的 dict
 	# 让 prev_map 为空，下次完整采集仍会全员误报新增（Issue #2111）。
 	dropped = len(items) != len(data)
+	# 显式写了 uid 却为空的记录也不能作为跨天基线（Issue #3230）：它留在返回值里
+	# 供展示，但 _current_diff_identity 为空，prev_map 永远匹配不到——次日完整
+	# 导出会把对应联系人误报「新增」。与丢弃行同口径降级为不完整基线。
+	if not dropped and any(not _current_diff_identity(item) for item in items):
+		dropped = True
 	if data and not items:
 		logger.warning(f"快照没有可用条目: {path}")
 		return None, dropped

@@ -18,7 +18,11 @@ from boss_agent_cli.search_filters import (
 	resolve_search_code_params,
 )
 from boss_agent_cli.commands._filter_errors import emit_filter_error
-from boss_agent_cli.services.saved_searches import configured_search_params, validate_stored_search_params
+from boss_agent_cli.services.saved_searches import (
+	configured_search_params,
+	split_unusable_saved_searches,
+	validate_stored_search_params,
+)
 
 
 def _build_params(
@@ -163,12 +167,24 @@ def preset_list_cmd(ctx: click.Context) -> None:
 	"""列出本地已保存的搜索预设。"""
 	with CacheStore(ctx.obj["data_dir"] / "cache" / "boss_agent.db") as cache:
 		items, corrupt = cache.list_saved_searches_with_corrupt()
+		# 存储层只标 JSON / 类型损坏；语义失效的条目在 `search --preset` 里
+		# 必然报 SAVED_SEARCH_INVALID，列表不能继续把它当可用预设推荐
+		# （Issue #3246）。
+		items, semantic_corrupt = split_unusable_saved_searches(items)
+		corrupt.extend(semantic_corrupt)
 	add_cmd = _hint_command(ctx, "preset add <name> <关键词>")
 	search_cmd = _hint_command(ctx, "search --preset <name>")
 	remove_cmd = _hint_command(ctx, "preset remove <name>")
 	hints: dict[str, Any] = {
 		# 空列表里没有 name 可搜索 / 删除：照抄只会换回一个不存在的预设。
-		"next_actions": [add_cmd] if not items else [search_cmd, remove_cmd]
+		# 只剩损坏项时先删坏行，同名 add 会覆盖并抹掉损坏状态（Issue #3299）。
+		"next_actions": (
+			[add_cmd]
+			if not items and not corrupt
+			else [_hint_command(ctx, "preset remove <名称>")]
+		)
+		if not items
+		else [search_cmd, remove_cmd]
 	}
 	if corrupt:
 		# 坏条目不能假装不存在：列表照常返回可用项，同时指明该删哪个。

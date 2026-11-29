@@ -25,6 +25,23 @@ def safe_text(value: Any) -> str:
 		return ""
 
 
+
+def usable_job_id(value: Any) -> str:
+	"""职位 ID 只认可用的标识值：strip 后非空字符串或非零整数。
+
+	``safe_text`` / ``field_text`` 会把类型漂移的 ``encryptJobId`` 变成伪身份：
+	``True`` / ``0`` / ``4.5`` / ``"  "`` 都会成为真值字符串，Agent 按该值继续
+	查询或打招呼会发出不可用的加密 ID，多个职位漂移成同一布尔时还会共用同一个
+	伪身份（Issue #3202）。非零整数按 #3185 的口径保留：平台可能把同一 ID 编码
+	成 JSON 数字；bool 是 int 子类但语义不同，浮点 / 容器 / 空白串按缺失处理。
+	"""
+	if isinstance(value, str):
+		return value.strip()
+	if type(value) is int and value != 0:
+		return safe_text(value)
+	return ""
+
+
 # 平台响应里的字段可能是显式的 null（"welfareList": null、"bossInfo": null）。
 # dict.get(key, default) 只在键不存在时用默认值，值为 null 时照样返回 None，
 # 下游一 join / 遍历 / 取子字段就崩，所以平台数据在边界处统一归一化。
@@ -167,9 +184,13 @@ class JobItem:
 			# 兜底：调用点应先用 dict_items 过滤，这里保证单独调用也不 traceback。
 			raw = {}
 		raw_job_type = scalar_or_none(raw.get("jobType"))
+		# 漂移的 encryptJobId（bool / 0 / 浮点 / 空白 / 容器）不能变成伪身份，
+		# 也不能拼出不可用的详情页 URL；与 job_card / pipeline 同口径
+		# （Issue #3202 / #3211）。
+		job_id = usable_job_id(raw.get("encryptJobId"))
 		return cls(
-			job_id=field_text(raw, "encryptJobId"),
-			job_url=job_public_url(field_text(raw, "encryptJobId")),
+			job_id=job_id,
+			job_url=job_public_url(job_id),
 			title=field_text(raw, "jobName"),
 			company=field_text(raw, "brandName"),
 			salary=field_text(raw, "salaryDesc"),
@@ -255,7 +276,7 @@ class JobDetail:
 		brand_info = field_dict(raw, "brandComInfo")
 		raw_job_type = scalar_or_none(job_info.get("jobType"))
 		return cls(
-			job_id=field_text(job_info, "encryptJobId"),
+			job_id=usable_job_id(job_info.get("encryptJobId")),
 			title=field_text(job_info, "jobName"),
 			company=field_text(brand_info, "brandName"),
 			salary=field_text(job_info, "salaryDesc"),

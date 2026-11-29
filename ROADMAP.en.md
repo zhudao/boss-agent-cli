@@ -4,6 +4,62 @@ This document tracks the medium-term and long-term direction of `boss-agent-cli`
 
 ## Released
 
+v3.9.52 (2026-11-29): Treat crawler `stopped` outcomes as terminal so the runner cannot clear a user's stop, and render verification guidance in the wizard TTY even when an `ACTION_UNCONFIRMED` step lacks `replay_safe` (Issues #3303, #3304).
+
+v3.9.51 (2026-11-29): Clear the local risk lock before privacy preflight and preserve partial-clean progress, delete shortlist rows with BLOB identifiers, point `preset list` at removal when only corrupt rows remain, and warn about login-state removal in privacy dry runs (Issues #3297, #3298, #3299, #3300).
+
+v3.9.50 (2026-11-29): Normalize chat-summary contact and message uids with one helper, stop ghost added/removed rows when legacy snapshots mix with uid records, keep undelivered-but-possible recruiter resume exchanges out of the retry path, and release `hr greet` claims on explicit platform rejection (Issues #3287, #3288, #3289, #3290).
+
+v3.9.49 (2026-11-29): Post-release narrow audits are closed out: batch greeting no longer retries or releases a claim on `INTERNAL_ERROR`; AI results reject boolean scores, config recovery keeps `--data-dir`, and `--clear-base-url` is no longer blocked by a bad stored value; wizard crawl timeouts keep their checkpoint and in-flight writes stopped for operator verification render guidance in the TTY; `hr location` keeps its claim when the platform gives no explicit failure code; shortlist hints stay consistent when the pool contains corrupt rows; `clean --dry-run` runs the read-only preflight and dangling login-state symlinks are removed (Issues #3272, #3273, #3274, #3275, #3276, #3277, #3279, #3280, #3281, #3283, #3284).
+
+v3.9.48 (2026-11-29): `hr last-messages` now prefers `from` / `to` uids belonging to the requested conversation, and mapped messages use the key-derived friend ID as authoritative instead of a null inner `friendId` or an unverified top-level `uid` (#3255); `hr chatmsg` gives operator guidance when the platform reports more messages but the page has no usable `mid`, instead of silently treating history as complete (#3256); browser preflight honors patchright `revisionOverrides` and `chromium_<host>_special-<rev>` directories while keeping a missing `INSTALLATION_COMPLETE` marker a deterministic failure (#3257); `doctor` gates CDP on the `--browser-source` policy so `httpx-only` no longer reports CDP availability or login guidance (#3258); spoken minute parsing now requires a complete digit boundary so `3点100` is no longer truncated to `3:10` in interview leads (#3261); crawler label and welfare lists normalize each element with `safe_text` so a huge integer no longer leaves the run permanently `stopped` (#3262); URL userinfo passwords containing `@` or `/` are fully redacted so no credential tail reaches envelopes or terminals (#3265); `detail` normalizes explicit and cached job IDs so whitespace no longer misreports greeted state (#3266); `recommend` now puts the next-page command in both the envelope and TTY so humans and agents see the same hint (#3267).
+
+v3.9.47 (2026-11-29): chat-snapshot completeness now matches cross-day diff identity so empty-uid observations no longer produce false "added" rows (#3230); `boss recommend` accepts top-level list payloads and duplicate friend-list pages mark truncation when `hasMore` is unknown (#3232, #3233); recruiter chat summaries skip empty values in last-message/status fallbacks, merge last messages per field, and the wizard chat-history container matches `hr chatmsg` (#3234–#3237); browser pre-dispatch local errors retain `request_sent=False` so writes known to be unsent no longer stay pending forever (#3240); explicit `search --page` now wins over a URL page and preset-invalid recovery guidance follows per-field provenance (#3242, #3243); browsing history rejects pseudo IDs for `securityId` / `lid` like `encryptJobId`, and `preset list` marks semantically corrupt presets (#3245, #3246); chat utilities decide integer limits by actually calling `str()`, and `NaN` / `Infinity` are no longer used as message-type labels (#3247, #3248); output normalization likewise keeps serializable 4300-digit integers (#3252).
+
+v3.9.46 (2026-11-29): unjudgeable platform responses (boolean-code `INTERNAL_ERROR`) are treated as unknown outcomes, keeping claims pending and marking wizard write steps `replay_safe: false`; `httpx-only` no longer reads stored credentials and returns `BROWSER_DISABLED` as promised; `boss agent run` forwards the global `--browser-source` (Issues #3225, #3226, #3227).
+
+v3.9.45 (2026-11-29): chat identity and raw identifiers are normalized (uid=0 treated as missing, message_id fallback skips unusable values, oversized type codes no longer raise), resume payload selection falls back on usable `geekDetailInfo` content and blank strings no longer shadow, and crawl shortlist dedupe shares the `usable_job_id` strip rule (Issues #3220, #3221, #3222).
+
+v3.9.44 (2026-11-29): communication-list aggregation shares the `usable_job_id` identity rule, so numeric `encryptJobId` values no longer cause distinct jobs of one contact to be silently merged; `default_headers` keys are validated at import time instead of crashing on the first request (Issues #3216, #3217).
+
+v3.9.43 (2026-11-29): `-o` rejects trailing directory syntax and overlong paths as parameter errors before any side effect; contact lookup reports "not found" only on an explicit `hasMore=false`; job detail and recommendation `job_id` / `job_url` no longer carry drifted pseudo-identities, numeric `encryptJobId` values participate in dedupe, and private-file directories created under a loose umask are tightened to 0700 (Issues #3208, #3210, #3211, #3213).
+
+v3.9.42 (2026-11-29): wizard result menus and the job detail panel keep usable fallbacks when earlier fields drift to containers / booleans / blanks; watch runs show hit / seen counts and new jobs, which can be opened for detail or apply from the result menu (Issue #3205).
+
+v3.9.41 (2026-11-29): chat export diff ordering is stable across processes and drifted `prev_date` no longer renders `None`; job-id normalization rejects type-drifted values (bool / 0 / float / blank) and `job_card` list booleans use JSON literals (Issues #3200, #3202).
+
+v3.9.40 (2026-11-29): `crawl shortlist` imports reject type-drifted identifiers; `crawl status` / `resume` fail closed on non-object `hook_results` entries; the risk-lock fallback write and stale cleanup stay inside the data directory; the crawl request budget applies the list-pacing wait floor; automation decisions use only candidate-side text as evidence; interview-time extraction understands candidate negation and cancellation; recruiter last-message merging picks the newest by timestamp (Issues #3185, #3186, #3189, #3190, #3193, #3194, #3197).
+
+v3.9.39 (2026-11-29): automation read failures are classified by platform code (login / rate limit / parameter each get the matching recovery guidance); state and audit-log writes tolerate lone surrogate characters; local-AI replies must be sendable visible text; the `--limit` budget only counts conversations actually dispatched, and dry-run reports reflect the breaker state a real run would hit (Issues #3176, #3177, #3178, #3182).
+
+v3.9.38 (2026-11-28): the automation queue now fails closed when a record's `platform` key is missing or blank, and `CREATE_INTERVIEW_LEAD` shares the `allowed_actions` / `auto_execute_threshold` gates with other actions (Issues #3171, #3173).
+
+v3.9.37 (2026-11-28): successor/recovery hints in the `crawl` and `ai` command families now protect dash-leading positional arguments and put options first, so run_ids and resume names starting with `-` can be replayed verbatim (Issues #3165, #3168).
+
+v3.9.36 (2026-11-28): temp-file cleanup in atomic writers and salt creation is now best-effort, so a cleanup failure no longer masks the primary commit error or reports a successful write as failed (Issue #3163).
+
+v3.9.35 (2026-11-28): automation `write_state()` now follows the same precedence as the read path: an open breaker in `state.json` survives a closed `stop.json` marker, so dry-run checkpoints cannot clear the stop latch; only an explicit resume can (Issue #3160).
+
+v3.9.34 (2026-11-28): wizard recovery hints now protect leading-dash resume names and run ids with `--` and keep the active `--data-dir`; resume export `LOCAL_IO_ERROR.details` retains errno, strerror and the underlying cause (Issue #3155 #3156).
+
+v3.9.33 (2026-11-28): `chatmsg` next-page hints for the lookup path place the uid after the options and protect leading dashes with `--`, so agents can replay them verbatim while keeping `--raw` (Issue #3151).
+
+v3.9.32 (2026-11-28): output-path preflight errors for NUL-containing paths retain `EINVAL`, the underlying cause, and the filename instead of `[Errno None] None` (Issue #3149).
+
+v3.9.31 (2026-11-28): stoken refresh with an explicit `--cdp-url` now honors the `browser-source` policy; sources that forbid new contexts fail closed instead of persisting a stoken from an anonymous session (Issue #3145).
+
+v3.9.30 (2026-11-28): an explicit `browser-source=httpx-only` no longer gets its empty channel allowlist overridden by a simultaneous `--cdp-url`; read-only requests stay on httpx while page-only capabilities remain refused by policy (Issue #3143).
+
+v3.9.29 (2026-11-28): a closed `stop.json` no longer overrides an open circuit breaker in `state.json`; `SafetyGuard` and the unified stop check now agree, preventing recruiting writes while tripped (Issue #3140).
+
+v3.9.28 (2026-11-28): MCP `boss_config` `set` / `reset` write interruptions now point to `boss_config list` for local verification instead of asking the agent to inspect nonexistent checkpoints or platform writes (Issue #3137).
+
+v3.9.27 (2026-11-28): the local AI reply channel now falls back to templates for provider / model type drift and whitespace-only API keys, instead of sending stringified bad values or non-credentials to the provider (Issue #3134).
+
+v3.9.26 (2026-11-28): local configuration errors while reading `ai_base_url` in wizard `ai_assist` no longer escape as retryable network errors; type drift in `ai_model` / `ai_provider` is no longer stringified into plausible values sent to the provider; both the wizard and `ai local smoke` treat a whitespace-only API key as not configured. All now report non-retryable errors with recovery commands (Issue #3126 #3128 #3130 #3132).
+
+v3.9.25 (2026-11-28): a non-string `ai_base_url` is no longer treated as unset and silently replaced by the provider default endpoint; reading it now raises a local configuration error with a recovery hint (Issue #3123).
+
 v3.9.24 (2026-11-28): `search` and wizard `candidate_search` now trust the platform / last-scanned page so the envelope, next-page command, index snapshot and step data share one source, including cache hits; wizard `candidate_export` reports `count_reached` when the requested count is filled, matching the CLI (Issue #3118 #3119).
 
 v3.9.23 (2026-11-28): `chat` pagination now trusts the platform's valid page number, so the envelope page and next-page hint no longer fall back to the requested page; `hasMore` stays boolean-only and `total` still matches the rendered row count (Issue #3115).

@@ -173,7 +173,7 @@ def test_same_contact_under_another_job_is_not_merged(first_job: Any, second_job
 
 @pytest.mark.parametrize(
 	("first_job", "second_job"),
-	[(None, None), (5, {"id": 1}), ("", "   "), ("job_1", " job_1 ")],
+	[(None, None), (0, {"id": 1}), ("", "   "), ("job_1", " job_1 ")],
 	ids=["both-null", "both-drifted", "both-blank", "padded"],
 )
 def test_duplicate_contact_is_collapsed_when_job_ids_do_not_disagree(first_job: Any, second_job: Any) -> None:
@@ -418,8 +418,8 @@ def test_duplicate_favorite_within_one_page_is_collapsed() -> None:
 
 @pytest.mark.parametrize(
 	"drifted_job_id",
-	[None, 5, True, {"id": 1}, "", "   "],
-	ids=["null", "int", "bool", "dict", "empty", "blank"],
+	[None, 0, 4.5, True, {"id": 1}, "", "   "],
+	ids=["null", "zero", "float", "bool", "dict", "empty", "blank"],
 )
 def test_favorites_without_usable_job_id_are_all_kept(drifted_job_id: Any) -> None:
 	"""没有可用职位 ID 的卡片无法判断是否重复：照旧保留，由入库层按缺主键跳过。"""

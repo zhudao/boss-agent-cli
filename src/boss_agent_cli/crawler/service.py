@@ -54,7 +54,7 @@ from boss_agent_cli.crawler.hooks import (
 	verify_hook_profile,
 )
 from boss_agent_cli.crawler.transport import CrawlRiskError, CrawlTransport
-from boss_agent_cli.display import boss_command, risk_error_message, shell_argument
+from boss_agent_cli.display import boss_command, positional_hint, risk_error_message
 from boss_agent_cli.services.file_lock import exclusive_file_lock, run_lock_path
 from boss_agent_cli.services.text_files import sanitize_surrogates
 
@@ -382,7 +382,7 @@ class CrawlOutcome:
 			"detail_checks": self.detail_checks,
 			"checkpoint": {
 				"next_page": self.next_page,
-				"resume_command": boss_command(f"crawl resume {shell_argument(self.run_id)}", data_dir=self.data_dir),
+				"resume_command": boss_command(f"crawl resume {positional_hint(self.run_id)}", data_dir=self.data_dir),
 			},
 			"output_paths": self.output_paths,
 			"requests_attempted": self.requests_attempted,
@@ -397,6 +397,10 @@ class CrawlOutcome:
 		if self.risk_lock is not None:
 			result["risk_lock"] = self.risk_lock
 		return result
+
+
+#: 列表请求的刻意节流上限；请求预算的等待下限必须容得下它（Issue #3190）。
+_MAX_LIST_PACING_SECONDS = 10.0
 
 
 class CrawlBudget:
@@ -421,7 +425,7 @@ class CrawlBudget:
 
 	def wait(self, kind: str, on_wait: Callable[[float], None] | None = None) -> None:
 		check_request_control(self._check)
-		low, high = (5.0, 10.0) if kind == "list" else (3.0, 6.0)
+		low, high = (5.0, _MAX_LIST_PACING_SECONDS) if kind == "list" else (3.0, 6.0)
 		interval = self._random_delay(low, high)
 		now = self._clock()
 		remaining = self._cache.reserve_crawl_budget("zhipin:all", now=now, interval=interval)
@@ -577,7 +581,12 @@ class CrawlService:
 		# 调用它：已完成的 run 直接返回既有结果（Issue #1412）。
 		self._preflight = preflight
 		self._unpersisted_risk_lock: cdp_risk_lock.RiskLock | None = None
-		self._request_budget = RequestBudget.for_data_dir(data_dir)
+		# 等待上限必须容得下列表请求的刻意节流（Issue #3190）：CrawlBudget.wait()
+		# 按 5–10 秒节流，未传 pacing_limit 时用户配置的过小等待上限会让第 2 页
+		# 起的请求在节流等待后、发出前被超时拒绝（#2461 的同一口径）。
+		self._request_budget = RequestBudget.for_data_dir(
+			data_dir, pacing_limit=_MAX_LIST_PACING_SECONDS
+		)
 
 	def execution_lock(self, run_id: str) -> AbstractContextManager[bool]:
 		"""同一 crawl run 的执行权：跨进程独占、不等待，进程退出时由操作系统释放。
@@ -1435,15 +1444,41 @@ def _detail_id(value: Any) -> str:
 	return value
 
 
+def _stable_job_id(value: Any) -> str:
+	"""稳定职位标识：只接受非空字符串或非零整数，其余类型按缺失处理。
+
+	``bool`` 是 ``int`` 的子类但语义不同（``True`` 会被当成职位 ID），必须
+	显式排除。容器与浮点同理：``str()`` 出来的 ``"{'a': 1}"`` / ``"1.5"``
+	不是平台下发的标识，写进候选池后既不能用于请求，还会让不同职位以同一个
+	伪主键互相去重（Issue #3185）。
+
+	字符串返回 strip 后的值：``shortlist add`` 接受带首尾空白的 argv 并原样
+	落库，去重键不归一会让 ``" j1 "`` 与 ``"j1"`` 被当成两个职位，导入时
+	重复插行、``existing_count`` 失真（Issue #3222；与 ``usable_job_id``
+	同口径）。
+	"""
+	if isinstance(value, str):
+		return value.strip()
+	if type(value) is int and value != 0:
+		return safe_text(value)
+	return ""
+
+
+def _join_field_texts(value: Any) -> str:
+	"""把标签 / 福利列表拼成展示文本。
+
+	列表元素与其余展示字段同走 ``safe_text``：超过十进制转换上限的整数按缺失
+	跳过，不能让一个坏元素把整个采集页打成永久可恢复的 ``stopped``（Issue
+	#3262）。非列表沿用原有标量 / 容器文本口径。
+	"""
+	if isinstance(value, list):
+		return "、".join(text for text in (safe_text(item) for item in value) if text)
+	return safe_text(value or "")
+
+
 def _normalize_job(raw: dict[str, Any], query: str, page_no: int, rank: int) -> tuple[str, dict[str, Any]]:
 	# 不能把对象等异常值变成稳定身份，否则不同职位可能共用去重键（Issue #2574）。
-	raw_id = raw.get("encryptJobId")
-	if isinstance(raw_id, str):
-		job_id = raw_id if raw_id.strip() else ""
-	elif type(raw_id) is int and raw_id != 0:
-		job_id = safe_text(raw_id)
-	else:
-		job_id = ""
+	job_id = _stable_job_id(raw.get("encryptJobId"))
 	# 平台 JSON 可能出现孤立代理项；SQLite 绑定的去重键需保留可编码的形式
 	# （Issue #2350）。详情标识用于请求，不得发送改写过的值。
 	job_id = sanitize_surrogates(job_id)
@@ -1472,8 +1507,8 @@ def _normalize_job(raw: dict[str, Any], query: str, page_no: int, rank: int) -> 
 		"industry": field_text(raw, "brandIndustry"),
 		"education": field_text(raw, "jobDegree"),
 		"experience": field_text(raw, "jobExperience"),
-		"labels": "、".join(str(item) for item in labels) if isinstance(labels, list) else str(labels or ""),
-		"benefits": "、".join(str(item) for item in benefits) if isinstance(benefits, list) else str(benefits or ""),
+		"labels": _join_field_texts(labels),
+		"benefits": _join_field_texts(benefits),
 		"post_description": "",
 		"address": "",
 		"boss_name": field_text(raw, "bossName"),
@@ -1501,8 +1536,13 @@ def _hook_injections(raw: Any, *, run_id: str = "") -> tuple[HookInjection, ...]
 		return ()
 	injections: list[HookInjection] = []
 	for item in raw:
+		# 非对象元素之前被静默跳过：与 ``success`` 类型漂移的 fail-closed 口径
+		# 不一致，crawl status / resume 会把损坏记录伪装成「没有 Hook 记录」
+		# （Issue #3186）。
 		if not isinstance(item, dict):
-			continue
+			raise CacheRecordInvalid(
+				"crawl_run", run_id, "hook_results", f"数组元素期望对象，实际是 {type(item).__name__}"
+			)
 		success = item.get("success", False)
 		# bool("false") / bool(0) 都会把失败的注入显示成成功：断点里的 success
 		# 只认真正的布尔值，类型漂移按记录损坏处理（Issue #1484）。

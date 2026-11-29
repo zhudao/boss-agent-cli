@@ -24,7 +24,7 @@ from boss_agent_cli.automation.storage import AutomationStore
 from boss_agent_cli.auth.identity import account_scope
 from boss_agent_cli.auth.manager import AuthManager
 from boss_agent_cli.api.endpoints import CITY_CODES
-from boss_agent_cli.ai.config import AIConfigStore, ai_float_setting, ai_int_setting
+from boss_agent_cli.ai.config import AIConfigStore, ai_float_setting, ai_int_setting, ai_text_setting
 from boss_agent_cli.ai.service import AIService, AIServiceError, recovery_action_for
 from boss_agent_cli.cache.store import (
 	CacheRecordInvalid,
@@ -95,7 +95,11 @@ from boss_agent_cli.crawler.transport import DrissionCrawlerSession, ensure_craw
 from boss_agent_cli.services.install_extras import extras_requirement
 from boss_agent_cli.services.labels import LABEL_MAP, brief_label, parse_label_id
 from boss_agent_cli.services.recommend_items import build_recommend_items
-from boss_agent_cli.services.recruiter_chat_summary import enrich_friend_summaries, normalize_last_message
+from boss_agent_cli.services.recruiter_chat_summary import (
+	enrich_friend_summaries,
+	message_items as recruiter_message_items,
+	normalize_last_message,
+)
 from boss_agent_cli.services.recruiter_last_messages import (
 	DEFAULT_SUMMARY_LIMIT,
 	MAX_SUMMARY_LIMIT,
@@ -111,9 +115,9 @@ from boss_agent_cli.display import (
 	RISK_ERROR_CONTRACTS,
 	boss_command,
 	error_contract_for_code,
+	positional_hint,
 	risk_error_contract,
 	risk_error_message,
-	positional_hint,
 	shell_argument,
 )
 from boss_agent_cli.match_score import score_job_dict
@@ -1014,7 +1018,9 @@ def _unwrap(
 	details = response.get("__cli_error_details__") if isinstance(response, dict) else None
 	# 写操作的结果未知一律禁止重放：ACTION_UNCONFIRMED 明确结果未知，UNKNOWN 则
 	# 无法证明动作没有发生（读取的 UNKNOWN 会先被映射成可重试的 NETWORK_ERROR）。
-	replay_safe = not (code == "ACTION_UNCONFIRMED" or (code == "UNKNOWN" and write))
+	# INTERNAL_ERROR 在平台响应路径上只由布尔 code 产生，文案即「无法判定操作
+	# 结果」，写步骤同样必须拦下（Issue #3225）。
+	replay_safe = not (code == "ACTION_UNCONFIRMED" or (code in {"UNKNOWN", "INTERNAL_ERROR"} and write))
 	if not replay_safe and context is not None:
 		recovery = _unconfirmed_write_recovery(context, check_command)
 	raise WorkflowActionError(
@@ -1864,7 +1870,7 @@ def _ai_assist(context: ActionContext, inputs: Mapping[str, Any], prior: Mapping
 			recoverable=True,
 			recovery_action=(
 				f"修正 resumes/{resume_name}.json 的 JSON 内容后重试，"
-				f"或执行 {_hint_command(context, f'resume delete {shell_argument(resume_name)}')} 后重新创建；"
+				f"或执行 {_hint_command(context, f'resume delete {positional_hint(resume_name)}')} 后重新创建；"
 				"该文件只存在本机"
 			),
 		)
@@ -1879,32 +1885,42 @@ def _ai_assist(context: ActionContext, inputs: Mapping[str, Any], prior: Mapping
 	config_store = AIConfigStore(context.data_dir)
 	config = config_store.load_config()
 	api_key = config_store.get_api_key()
-	base_url = config_store.get_base_url()
-	model = config.get("ai_model")
-	if not api_key or not base_url or not model:
+	# 字符串配置项与 ai 命令族共用读取函数：数组 / 数字不能靠 str() 变成
+	# 看起来合法的模型名发给服务商（Issue #3128）；base_url 的本地配置错误
+	# 也必须收口，不能逃逸后被 runner 兜成可重试的 NETWORK_ERROR（Issue #3126）。
+	# provider 虽由 get_base_url() 解析端点，类型仍要先校验，避免漂移被笼统
+	# 报成 AI_NOT_CONFIGURED。
+	try:
+		model = ai_text_setting(config, "ai_model") or ""
+		ai_text_setting(config, "ai_provider")
+		base_url = config_store.get_base_url()
+		# 数值项与 ai 命令同口径校验：坏值不能原样发给服务商、只换回泛化的
+		# 平台错误；本地配置问题给 CONFIG_INVALID 与修复命令（Issue #1209、#1525）。
+		temperature = ai_float_setting(config, "ai_temperature", 0.7)
+		max_tokens = ai_int_setting(config, "ai_max_tokens", 4096)
+	except ValueError as exc:
+		fix = getattr(exc, "recovery_hint", None)
+		raise WorkflowActionError(
+			"CONFIG_INVALID",
+			f"本地 AI 配置损坏：{exc}",
+			recoverable=True,
+			# 字符串项异常自带精确修复命令；数值项沿用既有提示。
+			recovery_action=_hint_command(context, fix or "ai config --max-tokens 4096 --temperature 0.7"),
+			auto_retry=False,
+		) from exc
+	# 纯空白 key 是真值，但 CLI 的 api_key_is_set() 按未设置处理；向导同口径，
+	# 不把必然失败的凭据发给服务商（Issue #3130）。
+	if not api_key or not api_key.strip() or not base_url or not model or not model.strip():
 		raise WorkflowActionError(
 			"AI_NOT_CONFIGURED",
 			"AI 服务未配置",
 			recoverable=True,
 			recovery_action=_hint_command(context, "ai config --provider <provider> --model <model> --api-key <key>"),
 		)
-	# 数值项与 ai 命令同口径校验：坏值不能原样发给服务商、只换回泛化的
-	# 平台错误；本地配置问题给 CONFIG_INVALID 与修复命令（Issue #1209、#1525）。
-	try:
-		temperature = ai_float_setting(config, "ai_temperature", 0.7)
-		max_tokens = ai_int_setting(config, "ai_max_tokens", 4096)
-	except ValueError as exc:
-		raise WorkflowActionError(
-			"CONFIG_INVALID",
-			f"本地 AI 配置损坏：{exc}",
-			recoverable=True,
-			recovery_action=_hint_command(context, "ai config --max-tokens 4096 --temperature 0.7"),
-			auto_retry=False,
-		) from exc
 	service = AIService(
 		str(base_url),
 		api_key,
-		str(model),
+		model,
 		temperature=temperature,
 		max_tokens=max_tokens,
 	)
@@ -1937,6 +1953,8 @@ _EXPORT_OUTPUT_CONTRACTS: dict[OutputPathProblem, tuple[str, str]] = {
 	OutputPathProblem.NOT_WRITABLE: ("LOCAL_IO_ERROR", "换一个父目录可写的路径后重试"),
 	OutputPathProblem.UNEXPANDABLE_USER: ("INVALID_PARAM", "改用绝对路径或 ~/ 开头的当前用户路径"),
 	OutputPathProblem.FILENAME_NOT_UTF8: ("INVALID_PARAM", "改用合法 UTF-8 的文件名后重试"),
+	OutputPathProblem.TRAILING_SEPARATOR: ("INVALID_PARAM", "在 output 里给出完整文件名（去掉结尾的目录分隔符）"),
+	OutputPathProblem.NAME_TOO_LONG: ("INVALID_PARAM", "缩短文件名或路径后重试"),
 }
 
 
@@ -1978,6 +1996,10 @@ def _export_output_path(context: ActionContext, inputs: Mapping[str, Any], fmt: 
 		message = f"wizard export 的 output 里有一个系统里查不到的用户，无法展开家目录写法: {str(target)!r}"
 	elif problem is OutputPathProblem.FILENAME_NOT_UTF8:
 		message = f"wizard export 的 output 文件名不是合法 UTF-8，当前文件系统无法创建: {str(target)!r}"
+	elif problem is OutputPathProblem.TRAILING_SEPARATOR:
+		message = f"wizard export 的 output 以目录分隔符结尾，需要的是文件路径: {str(target)!r}"
+	elif problem is OutputPathProblem.NAME_TOO_LONG:
+		message = f"wizard export 的 output 文件名或路径超出文件系统上限，无法创建: {str(target)!r}"
 	elif problem is OutputPathProblem.NOT_WRITABLE:
 		message = f"wizard export 的 output 父目录不可写，无法创建输出文件: {str(target)!r}"
 	else:
@@ -2411,12 +2433,6 @@ def _attach_wizard_jobs(data: dict[str, Any], cache: CacheStore, run_id: str) ->
 	return merged
 
 
-def _is_stop_error(error: Any) -> bool:
-	"""普通 stopped 记录里识别「用户/工作流 stop」的中英文文案（Issue #1238）。"""
-	message = str(error or "")
-	return "stop requested" in message or "stop 请求" in message or "workflow stop" in message
-
-
 def _crawl_partial_details(data: Any) -> dict[str, Any]:
 	"""采集未完成时的断点信息：进度与已落盘结果（Issue #1834）。
 
@@ -2443,7 +2459,7 @@ def _crawl_outcome_result(outcome: Any, cache: CacheStore | None = None) -> Step
 		# 兜底只服务拿不到 checkpoint 的 outcome（如测试替身）：有 data_dir 时同样
 		# 保留目录，避免恢复命令落到默认目录的另一份采集记录。
 		resume_command = boss_command(
-			f"crawl resume {shell_argument(outcome.run_id)}",
+			f"crawl resume {positional_hint(outcome.run_id)}",
 			data_dir=getattr(outcome, "data_dir", None),
 		)
 	if cache is not None:
@@ -2451,7 +2467,7 @@ def _crawl_outcome_result(outcome: Any, cache: CacheStore | None = None) -> Step
 	# stop 的恢复命令不能是 `crawl resume`：它默认清除 stop 标记，用户刚发出的
 	# 停止会被工具自己的指引撤销（Issue #1238）。只读的 status 足够让人核对断点。
 	status_command = boss_command(
-		f"crawl status {shell_argument(outcome.run_id)}",
+		f"crawl status {positional_hint(outcome.run_id)}",
 		data_dir=getattr(outcome, "data_dir", None),
 	)
 	if outcome.status == "timeout_stopped":
@@ -2459,10 +2475,16 @@ def _crawl_outcome_result(outcome: Any, cache: CacheStore | None = None) -> Step
 			"WORKFLOW_TIMEOUT",
 			outcome.error or "workflow 超过设定时限",
 			recoverable=True,
+			# 采集超时是终态：保留原 run 的断点与恢复命令，runner 不能自动重放
+			# 整个步骤（crawl_start 会另建 run_id），也不是确定性失败（Issue #3276）。
+			auto_retry=False,
 			recovery_action=resume_command,
 			details=_crawl_partial_details(data),
 		)
-	if outcome.status == "workflow_stopped" or (outcome.status == "stopped" and _is_stop_error(outcome.error)):
+	# stopped 本身已是终态，不依赖错误文案是否含 stop token：文案漂移时
+	# 旧判定会落进通用 NETWORK_ERROR 并让 runner 自动重放 crawl_resume，
+	# 而该步骤带 clear_stop=True，等于撤销用户刚发出的停止（Issue #3303）。
+	if outcome.status in {"workflow_stopped", "stopped"}:
 		raise WorkflowActionError(
 			"WORKFLOW_STOPPED",
 			outcome.error or "crawl 已停止",
@@ -2526,7 +2548,7 @@ def _crawl_outcome_result(outcome: Any, cache: CacheStore | None = None) -> Step
 
 def _crawl_busy_error(context: ActionContext, exc: CrawlBusyError) -> WorkflowActionError:
 	"""同一个 crawl run 正由别的进程执行：本次没有发出任何请求，稍后恢复是安全的。"""
-	status_command = _hint_command(context, f"crawl status {shell_argument(exc.run_id)}")
+	status_command = _hint_command(context, f"crawl status {positional_hint(exc.run_id)}")
 	return WorkflowActionError(
 		"CRAWL_BUSY",
 		str(exc),
@@ -2943,8 +2965,8 @@ def _crawl_status(context: ActionContext, inputs: Mapping[str, Any], prior: Mapp
 				"CRAWL_RUN_NOT_FOUND",
 				f"未找到 crawl run: {run_id}",
 				recovery_action=(
-					f"用 boss crawl status {shell_argument(run_id)} 核对 run_id，"
-					"或用 boss crawl start <query> 新建任务"
+					f"用 {_hint_command(context, f'crawl status {positional_hint(run_id)}')} 核对 run_id，"
+					f"或用 {_hint_command(context, 'crawl start <query>')} 新建任务"
 				),
 			) from exc
 	# 风控暂停时 CLI `boss crawl status` 只给人工解锁步骤，不放 resume 到
@@ -2964,9 +2986,9 @@ def _crawl_status(context: ActionContext, inputs: Mapping[str, Any], prior: Mapp
 	next_action = None
 	if data.get("running_stale") or data.get("queue_overdue"):
 		if data.get("stop_requested"):
-			next_action = _hint_command(context, f"crawl stop {shell_argument(run_id)}")
+			next_action = _hint_command(context, f"crawl stop {positional_hint(run_id)}")
 		else:
-			next_action = _hint_command(context, f"crawl resume {shell_argument(run_id)} --background")
+			next_action = _hint_command(context, f"crawl resume --background {positional_hint(run_id)}")
 	return StepResult(data, next_action=next_action)
 
 
@@ -3024,8 +3046,8 @@ def _crawl_resume(context: ActionContext, inputs: Mapping[str, Any], prior: Mapp
 
 
 def _crawl_run_finished_error(context: ActionContext, run_id: str, status: str | None) -> WorkflowActionError:
-	status_command = _hint_command(context, f"crawl status {shell_argument(run_id)}")
-	results_command = _hint_command(context, f"crawl results {shell_argument(run_id)}")
+	status_command = _hint_command(context, f"crawl status {positional_hint(run_id)}")
+	results_command = _hint_command(context, f"crawl results {positional_hint(run_id)}")
 	return WorkflowActionError(
 		"CRAWL_RUN_FINISHED",
 		f"crawl 任务已结束（{status}），停止请求没有生效",
@@ -3068,7 +3090,7 @@ def _crawl_stop(context: ActionContext, inputs: Mapping[str, Any], prior: Mappin
 		raise _crawl_run_finished_error(context, run_id, final_status)
 	# 与 CLI `boss crawl stop` 的 next_actions 同口径：停止请求被受理或按
 	# 断点结算后，都要用 crawl status 确认最终进度（Issue #3053）。
-	status_command = _hint_command(context, f"crawl status {shell_argument(run_id)}")
+	status_command = _hint_command(context, f"crawl status {positional_hint(run_id)}")
 	if settle_reason is not None:
 		return StepResult(
 			{"run_id": run_id, "status": "stopped", "stale_recovered": True},
@@ -3311,7 +3333,10 @@ def _recruiter_chat_history(context: ActionContext, inputs: Mapping[str, Any], p
 			max_msg_id=_optional_int_input(inputs, "max_msg_id", minimum=1),
 		),
 		"聊天记录获取失败",
-		list_extractor=message_list,
+		# 与 `hr chatmsg` 共用同一份招聘者容器解析（Issue #3235）：候选人侧
+		# 的 message_list 把空数组视为缺失继续回退，而 #3038 已钉死招聘者
+		# 聊天页「首选容器为空就是明确空页」，两侧入口不能再给出不同条数。
+		list_extractor=recruiter_message_items,
 	)
 
 

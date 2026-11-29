@@ -443,7 +443,9 @@ def test_runner_creates_interview_lead_after_contact_exchange(tmp_path: Path) ->
 	report = run_automation_cycle(
 		adapter,
 		store,
-		AutomationConfig(),
+		# 线索门槛与其它动作共用 auto_execute_threshold（Issue #3173）：
+		# 该会话得分 72（confidence 0.72），显式放宽阈值以保留本用例意图。
+		AutomationConfig(auto_execute_threshold=0.7),
 		platform="zhipin",
 		dry_run=True,
 	)
@@ -456,7 +458,7 @@ def test_runner_creates_interview_lead_after_contact_exchange(tmp_path: Path) ->
 	live = run_automation_cycle(
 		adapter,
 		store,
-		AutomationConfig(),
+		AutomationConfig(auto_execute_threshold=0.7),
 		platform="zhipin",
 		dry_run=False,
 	)
@@ -891,10 +893,11 @@ def test_agent_queue_accepts_numeric_confidence(tmp_path: Path) -> None:
 	queue_dir = tmp_path / "automation"
 	queue_dir.mkdir()
 	# status 必须显式给出：缺字段按状态损坏拒绝（Issue #2022）。
+	# platform 同理：归属键缺字段按状态损坏拒绝（Issue #3171）。
 	rows = [
-		{"id": "p-1", "status": "pending", "confidence": 1},
-		{"id": "p-2", "status": "pending", "confidence": "0.5"},
-		{"id": "p-3", "status": "pending"},
+		{"id": "p-1", "platform": "zhipin", "status": "pending", "confidence": 1},
+		{"id": "p-2", "platform": "zhipin", "status": "pending", "confidence": "0.5"},
+		{"id": "p-3", "platform": "zhipin", "status": "pending"},
 	]
 	(queue_dir / "pending-actions.jsonl").write_text(
 		"".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
@@ -1321,7 +1324,8 @@ def test_interview_lead_is_deduplicated_across_cycles(tmp_path: Path) -> None:
 		"zhipin",
 		[_conversation("我在上海做过3年销售，大专，想看机会，周二 14:00 面试", "面试候选人")],
 	)
-	config = AutomationConfig()
+	# 与其它动作共用 auto_execute_threshold（Issue #3173）：该会话 confidence 0.72。
+	config = AutomationConfig(auto_execute_threshold=0.7)
 
 	for _ in range(3):
 		report = run_automation_cycle(adapter, store, config, platform="zhipin", dry_run=False)
@@ -1391,7 +1395,14 @@ def test_interview_lead_records_colloquial_time_verbatim(tmp_path: Path) -> None
 		"zhipin",
 		[_conversation("我在上海做过3年销售，大专，想看机会，明天下午3点30面试", "面试候选人")],
 	)
-	report = run_automation_cycle(adapter, store, AutomationConfig(), platform="zhipin", dry_run=False)
+	report = run_automation_cycle(
+		adapter,
+		store,
+		# 与其它动作共用 auto_execute_threshold（Issue #3173）：该会话 confidence 0.72。
+		AutomationConfig(auto_execute_threshold=0.7),
+		platform="zhipin",
+		dry_run=False,
+	)
 
 	assert report.events[0].action == PlatformAction.CREATE_INTERVIEW_LEAD.value
 	csv_text = (tmp_path / "automation" / "interview-leads.csv").read_text(encoding="utf-8")

@@ -9,11 +9,13 @@ from boss_agent_cli.api.models import safe_text
 from boss_agent_cli.cache.store import CacheStore
 from boss_agent_cli.crawler.service import (
 	CrawlSettings,
+	_detail_id,
 	_hook_injections,
+	_stable_job_id,
 	crawl_executor_active,
 	crawl_run_awaiting_worker,
 )
-from boss_agent_cli.display import boss_command, shell_argument
+from boss_agent_cli.display import boss_command, positional_hint
 from boss_agent_cli.services.text_files import is_utf8_encodable
 
 _PUBLIC_JOB_FIELDS = {
@@ -47,7 +49,7 @@ def crawl_status_from_run(
 	details_completed = sum(1 for item in jobs if item["detail_done"])
 	checkpoint: dict[str, Any] = {
 		"next_page": run["next_page"],
-		"resume_command": boss_command(f"crawl resume {shell_argument(run_id)}", data_dir=data_dir),
+		"resume_command": boss_command(f"crawl resume {positional_hint(run_id)}", data_dir=data_dir),
 	}
 	if run["status"] == "risk_stopped":
 		# 风险锁会先于浏览器构造阻断 resume（raise_if_locked）。这里只标记前置条件，
@@ -192,17 +194,18 @@ def import_crawl_shortlist(
 	# security_id 每次搜索请求都会轮换，不能参与跨 run 去重：同一职位重新采集后
 	# 再次导入会带着新值，复合键永远对不上，候选池里就多出一条重复记录。只按稳定
 	# 的 job_id 判断是否已存在；命中时保留已有标签、备注和首次加入时间（Issue #899）。
-	known_job_ids = {safe_text(item.get("job_id") or "") for item in cache.list_shortlist()}
+	known_job_ids = {_stable_job_id(item.get("job_id")) for item in cache.list_shortlist()}
 	imported: list[dict[str, str]] = []
 	existing_count = 0
 	skipped_count = 0
 	for selected_item in selected:
 		item = selected_item["payload"]
-		# 显式 null 不能经 ``str(None)`` 变成真值 "None"：那样空值检查失效，不同
-		# 职位会以同一个伪主键互相去重，候选池里落出一条 security_id/job_id 都是
-		# "None" 的记录（Issue #2408）。与展示字段同口径按缺失处理。
-		security_id = safe_text(item.get("security_id") or "")
-		job_id = safe_text(item.get("job_id") or "")
+		# 标识字段与列表归一化同口径（``_detail_id`` / ``_stable_job_id``）：显式
+		# null 不能经 ``str(None)`` 变成真值 "None"（Issue #2408），``True`` / 容器
+		# / 浮点也不能变成 "True" / "{'a': 1}" 这类伪主键——它们会让不同职位互相
+		# 去重、把重复行静默计成已存在，且落库后无法用于后续请求（Issue #3185）。
+		security_id = _detail_id(item.get("security_id"))
+		job_id = _stable_job_id(item.get("job_id"))
 		# 纯空白主键与 shortlist add / 收藏批量导入同口径按缺失处理：它们无法
 		# 用于后续请求，写入后会占住唯一键，挡住同一职位的有效记录（Issue #2984）。
 		if (

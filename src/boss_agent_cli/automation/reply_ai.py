@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, replace
 from json import JSONDecodeError
 from pathlib import Path
 from typing import Any
 
-from boss_agent_cli.ai.config import AIConfigStore, AIConfigValueError, ai_int_setting
+from boss_agent_cli.ai.config import AIConfigStore, AIConfigValueError, ai_int_setting, ai_text_setting
 from boss_agent_cli.ai.local_models import RUNTIME_BASE_URLS
 from boss_agent_cli.ai.service import AIService, AIServiceError
 from boss_agent_cli.automation.config import AutomationConfig, ReplyStrategy
@@ -17,6 +18,13 @@ from boss_agent_cli.automation.models import Conversation, Decision, PlatformAct
 
 # 本地 reply provider 集合 == 本地模型运行时集合（单一真源在 ai.local_models）
 _LOCAL_AI_PROVIDERS = frozenset(RUNTIME_BASE_URLS)
+
+#: AI 回复里不可发送的字符：C0（保留 ``\t`` / ``\n``）与 C1 控制字符、
+#: Unicode 双向控制符。与 ``display._CONTROL_CHARS`` 同口径并补充 bidi：
+#: 回复会原样发给候选人，平台网页聊天按原文渲染（Issue #3178）。
+_UNSENDABLE_REPLY_CHARS = re.compile(
+	r"[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,21 +69,32 @@ def _draft_with_local_ai(
 ) -> Decision:
 	store = AIConfigStore(data_dir)
 	ai_config = store.load_config()
-	provider = str(ai_config.get("ai_provider", ""))
+	# 字符串项与 ai 命令族共用读取函数：数组 / 数字不能靠 str() 变成看似合法的
+	# provider / 模型名发给本地服务（Issue #3134）。非本地 provider 仍直接走模板，
+	# 不因为没启用的本地通道而报配置错误。
+	try:
+		provider = ai_text_setting(ai_config, "ai_provider") or ""
+	except AIConfigValueError as exc:
+		return replace(
+			decision,
+			reason=f"{decision.reason}; local ai config invalid ({exc}), template fallback",
+		)
 	if provider not in _LOCAL_AI_PROVIDERS:
 		return decision
 	api_key = store.get_api_key()
 	# 存量配置里的非法端点（手工编辑 / 旧版本写入）同样走模板降级：与下面的
 	# ai_max_tokens 漂移同口径，一处本地配置写坏不能中止整轮自动化（Issue #2254）。
 	try:
+		model = ai_text_setting(ai_config, "ai_model") or ""
 		base_url = store.get_base_url()
 	except AIConfigValueError as exc:
 		return replace(
 			decision,
 			reason=f"{decision.reason}; local ai config invalid ({exc}), template fallback",
 		)
-	model = ai_config.get("ai_model")
-	if not api_key or not base_url or not model:
+	# 纯空白 key 与空白模型名是真值，但与 CLI 的 api_key_is_set() / 命令层同口径
+	# 按未配置处理，不带着必然失败的凭据请求服务商（Issue #3130 #3134）。
+	if not api_key or not api_key.strip() or not base_url or not model or not model.strip():
 		return decision
 	# 上限类型漂移同样走模板降级：一处本地配置写坏不能中止整轮自动化（Issue #1196）。
 	try:
@@ -88,7 +107,7 @@ def _draft_with_local_ai(
 	service = AIService(
 		base_url=base_url,
 		api_key=api_key,
-		model=str(model),
+		model=model,
 		temperature=0.3,
 		# 上限跟随配置（ai local configure 写入 512）：思考模型写不完时可用 boss ai config --max-tokens 调大
 		max_tokens=max_tokens,
@@ -169,7 +188,7 @@ def parse_reply_draft(raw: str) -> ReplyDraft:
 		action=_utf8_text(action, "action"),
 		confidence=confidence,
 		# 首尾空白对聊天话术没有意义；全空白回复按空串处理，调用方退回模板。
-		reply=_utf8_text(reply, "reply").strip(),
+		reply=_sendable_reply(_utf8_text(reply, "reply")),
 		reason=_utf8_text(str(data["reason"]), "reason"),
 		risk_flags=tuple(_utf8_text(str(item), "risk_flags") for item in risk_flags),
 	)
@@ -188,6 +207,23 @@ def _utf8_text(value: str, field: str) -> str:
 		value.encode("utf-8")
 	except UnicodeEncodeError as exc:
 		raise ValueError(f"reply draft {field} is not valid UTF-8 text") from exc
+	return value
+
+
+def _sendable_reply(value: str) -> str:
+	"""校验 AI 回复是可发送的可见文本（Issue #3178）。
+
+	纯零宽 / 格式字符的回复经 ``.strip()`` 后仍非空，``if not draft.reply``
+	拦不住；confidence 达标时会作为一条空白消息发给候选人。NUL / C0 / C1
+	控制字符可能截断请求体，双向控制符可伪造消息的显示方向。统一抛
+	``ValueError`` 走既有的「本地 AI 解析失败」模板降级 + 人工复核分支，
+	不发送任何消息。CRLF 先归一为 LF，避免误伤正常的跨平台换行。
+	"""
+	value = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+	if _UNSENDABLE_REPLY_CHARS.search(value):
+		raise ValueError("reply draft reply contains control characters")
+	if value and not any(char.isprintable() for char in value):
+		raise ValueError("reply draft reply has no visible text")
 	return value
 
 

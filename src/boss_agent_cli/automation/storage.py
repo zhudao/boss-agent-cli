@@ -340,7 +340,11 @@ class AutomationStore:
 	def read_state(self) -> dict[str, Any]:
 		state = AutomationStore.read_state_snapshot(self.root.parent)
 		stop = self.read_stop()
-		if "open" in stop:
+		# stop.json 的关闭标记只代表显式 resume，不能反过来解除 state.json 里
+		# 仍打开的闩锁：SafetyGuard 与 stop_reason_for() 必须对同一份状态得出
+		# 同一个停止结论（Issue #3140）。只有明确打开 / 损坏 fail-closed 的
+		# stop 才覆盖快照。
+		if stop.get("open") is True:
 			state.setdefault("autonomy", {})["circuit_breaker"] = stop
 		return state
 
@@ -448,10 +452,13 @@ class AutomationStore:
 			if "open" in breaker and not isinstance(breaker["open"], bool):
 				raise AutomationStateError(self.state_path, "autonomy.circuit_breaker.open 必须是布尔值")
 			stop = self.read_stop()
-			if breaker.get("open") and not stop:
+			if breaker.get("open") and stop.get("open") is not True:
 				# 内存快照可能来自周期开始时：操作者可能已显式清除闩锁
 				# （agent resume / 手工删除 stop.json）。磁盘 state.json 存在时以它
 				# 为准——仍熔断才重建 stop，已解除则不复活（Issue #2562）。
+				# stop.json 的关闭标记只是显式恢复的痕迹，不能当作“已处理”跳过
+				# 磁盘校验：读侧（Issue #3140）仍以 state.json 里打开的熔断为准，
+				# 写侧若把关闭标记当真，dry-run checkpoint 会把闩锁抹掉（Issue #3160）。
 				try:
 					state_mode = _path_mode(self.state_path)
 				except (OSError, ValueError) as exc:
@@ -474,14 +481,20 @@ class AutomationStore:
 					state.setdefault("autonomy", {})["circuit_breaker"] = (
 						disk_breaker if isinstance(disk_breaker, dict) else {}
 					)
-			if "open" in stop:
+			if stop.get("open") is True:
 				state.setdefault("autonomy", {})["circuit_breaker"] = stop
 			self._write_json_atomic(self.state_path, state)
 
 	def _write_json_atomic(self, path: Path, value: dict[str, Any]) -> None:
 		fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=self.root)
 		try:
-			with os.fdopen(fd, "w", encoding="utf-8") as handle:
+			# 平台失败文案里的 ``"\ud800"`` 转义经 json.loads 还原成孤立代理字符，
+			# 严格 UTF-8 编码会让 state.json / stop.json 的整次写入失败。预派发时
+			# 已落盘的 executing 标记因此无法清理，下一轮把平台的确定性拒绝误判成
+			# 「结果未知」并打开熔断（Issue #3177）。与 json_files.write_json_atomic
+			# 同口径（Issue #1294）：backslashreplace 落成 JSON 合法的 ``\ud800``
+			# 转义，读回值不变。
+			with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as handle:
 				try:
 					json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
 				except (ValueError, TypeError, RecursionError) as exc:
@@ -890,8 +903,11 @@ class AutomationStore:
 		_refuse_symlink_write(path, "队列文件")
 		try:
 			# 上一次写入的末行可能缺少换行。保留其分隔符，避免追加后两条记录
-			# 粘成一行并在读取时一起丢失（Issue #2072）。
-			record = (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+			# 粘成一行并在读取时一起丢失（Issue #2072）。平台失败文案可含孤立
+			# 代理字符：action-log 是审计记录，不能因为原因不可编码而丢失
+			# （Issue #3177，与 json_files.write_json_atomic 的 backslashreplace
+			# 同口径，读回值不变）。
+			record = (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8", "backslashreplace")
 			with path.open("a+b") as handle:
 				handle.seek(0, os.SEEK_END)
 				if handle.tell() > 0:
@@ -948,6 +964,23 @@ def _row_text(row: dict[str, Any], key: str, path: Path, default: str = "") -> s
 	return value
 
 
+def _row_platform(row: dict[str, Any], path: Path) -> str:
+	"""读取队列记录的平台归属；缺失 / 空串 / 纯空白按状态损坏上报。
+
+	``platform`` 是队列的归属键：`_row_text` 的默认值 `""` 不属于任何
+	`--platform`，这类行既不会参与在途认领，也不会有任何 run 处理它。
+	结果未知的 executing 行因此失去重放屏障，同候选人 pending 仍会被
+	派发；stats 却仍会计数（Issue #3171）。与缺失 status 的 Issue #2022
+	同口径 fail-closed；非空但未注册的平台名保持可读，按平台过滤跳过。
+	"""
+	platform = _row_text(row, "platform", path)
+	if not platform.strip():
+		raise AutomationStateError(
+			path, f"记录 {str(row.get('id', ''))!r} 缺少 platform 字段或为空"
+		)
+	return platform
+
+
 def _review_from_row(row: dict[str, Any], path: Path) -> ReviewItem:
 	if "status" not in row:
 		# 与 pending 队列同口径（Issue #2022）：缺字段的复核项不能默认成
@@ -964,7 +997,7 @@ def _review_from_row(row: dict[str, Any], path: Path) -> ReviewItem:
 	return ReviewItem(
 		id=str(row.get("id", "")),
 		ts=str(row.get("ts", "")),
-		platform=_row_text(row, "platform", path),
+		platform=_row_platform(row, path),
 		candidate_key=_row_text(row, "candidate_key", path),
 		action=action,
 		status=status,
@@ -1012,7 +1045,7 @@ def _pending_from_row(row: dict[str, Any], path: Path) -> PendingAction:
 	return PendingAction(
 		id=str(row.get("id", "")),
 		ts=str(row.get("ts", "")),
-		platform=_row_text(row, "platform", path),
+		platform=_row_platform(row, path),
 		candidate_key=_row_text(row, "candidate_key", path),
 		action=action,
 		status=status,

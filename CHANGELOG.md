@@ -4,6 +4,236 @@
 
 ## [Unreleased]
 
+## [3.9.52] - 2026-11-29
+
+### Fixed
+
+- 采集 outcome 的 `status="stopped"` 不再依赖错误文案判定，runner 不会自动重试并撤销用户的 stop；恢复指引改为只读 `crawl status`（Issue #3303）。
+- 向导 TTY 与恢复层共用结果未知判定：步骤错误 `ACTION_UNCONFIRMED` 即使缺 `replay_safe` 也渲染核对面板，不再显示成功结果（Issue #3304）。
+
+## [3.9.51] - 2026-11-29
+
+### Fixed
+
+- `hr reply` 对写后结果未知的异常按 `ACTION_UNCONFIRMED` 收尾，不再报可重试的 `NETWORK_ERROR`；确定未发出的异常仍走既有契约（Issue #3292）。
+- `exchange` 的写后异常统一使用求职者侧核对指引，不再提示招聘者 `hr chatmsg` 或自动重试（Issue #3293）。
+- `CIRCUIT_BREAKER_OPEN` 的 `recovery_action`、信封提示与 TTY 文案统一按运行角色生成，求职者侧不再出现 `--role recruiter`（Issue #3294）。
+- `clean --risk-lock --privacy` 先清锁再做缓存 / 隐私预检：坏缓存库不再吞掉已解除的锁与 `data.results`，dry-run 同样带回进度（Issue #3297）。
+- `shortlist remove` 同时匹配 TEXT 与 BLOB 形态的标识，旧格式候选行不再「看得到、删不掉」却报 `removed:true`（Issue #3298）。
+- `preset list` 只剩损坏预设时 `next_actions` 改为先 `preset remove`，不再建议同名 add 覆盖坏记录（Issue #3299）。
+- `clean --privacy --dry-run` 的 `operator_actions` 同样提示会清除本地登录态并需要重新登录，TTY 预演不再漏掉该后果（Issue #3300）。
+
+## [3.9.50] - 2026-11-29
+
+### Fixed
+
+- `chat-summary` 的联系人 gid 与消息 `from.uid` 都按 `stable_uid` 归一：仅首尾空白不同的 uid 不再把对方最新消息误判成我方发言，`stage` / `pending_action` / `risk_flags` 与无空白形态一致（Issue #3287）。
+- 缺少 `uid` 键、只能回退轮换 `security_id` 的旧快照不再被当作完整基线：同一联系人不会被同时报成新增与消失（Issue #3288）。
+- `hr resume --exchange` 对读超时等无法证明未发出的写异常按 `ACTION_UNCONFIRMED` 收尾，不再报 `NETWORK_ERROR` 并提示自动重试；确定未发出的异常仍走既有可重试契约（Issue #3289）。
+- `hr greet` 收到平台明确拒绝时释放 pending；释放失败则给出精确的 `clean --pending-recruiter-greet` 指引，不再把确定失败锁成永久「结果未知」。风险与未知结果响应保持原硬边界（Issue #3290）。
+
+## [3.9.49] - 2026-11-29
+
+### Fixed
+
+- `batch-greet` 改用与单次 `greet` 相同的响应分类：`INTERNAL_ERROR` 与 `UNKNOWN` / `NETWORK_ERROR` / `ACTION_UNCONFIRMED` 同口径按结果未知停批，不再重试同一写请求或释放预约（Issue #3272）。
+- AI 结果类型校验拒绝把布尔值当整数分数：`match_score` / `match_score_before` / `match_score_after` 为 `true` / `false` 时按 `AI_PARSE_ERROR` 回报，不再以 `ok:true` 回显布尔分数（Issue #3273）。
+- AI 配置错误的 `recovery_action` 与 `hints.next_actions` 同源：自定义 `--data-dir` 下的修复命令不再丢掉数据目录参数（Issue #3274）。
+- `ai config --provider <name> --clear-base-url` 不再读取待清除的坏类型旧端点，清除路径可正常落盘（Issue #3275）。
+- 向导采集超时是终态：`crawl_start` / `crawl_resume` 的 `WORKFLOW_TIMEOUT` 不再被 runner 自动重试并另建 run_id，保留原断点与恢复命令；runner 等待重试期间自身的超时语义不变（Issue #3276）。
+- 向导在途写被 stop 命中后，TTY 改为渲染错误面板和「先核对平台记录、不要重试」指引，不再把 `replay_safe=false` 的停止运行显示成「操作成功 / 已完成」（Issue #3277）。
+- `hr location` 在平台响应没有明确失败码（`null` / 布尔 / 空白串）时保留 pending 并按 `LOCATION_RESULT_UNKNOWN` 收尾，不再一边提示核对送达结果一边删掉防重发预约；明确业务失败码的释放口径不变（Issue #3279）。
+- `shortlist list` 在候选池只剩损坏行时，`next_actions` 改为先删除坏行，不再与真人指引里的「先删后加」互相矛盾（Issue #3280）。
+- `shortlist compare` 改用带损坏名单的读取入口：不可读行不再静默报空并建议 add，JSON 信封同样暴露 `corrupt` 与真人核对指引（Issue #3281）。
+- `clean --privacy --dry-run` 也执行只读预检：不可写目录等阻塞条件在预览阶段即暴露，不再让 Agent 拿着必然失败的真实清理命令执行（Issue #3283）。
+- `clean --privacy` 删除悬空登录态符号链接本身（dry-run 报告 1 项），不再留下让 `status` 持续报 `LOCAL_IO_ERROR` 的残留；链接目标不被跟随（Issue #3284）。
+
+## [3.9.48] - 2026-11-29
+
+### Fixed
+
+- URL userinfo 口令含未编码 `@` / `/` 时按最后一个 `@` 切分并整体脱敏，余段不再泄漏进 JSON 信封或 TTY；无 userinfo 的 URL 路径 `@` 不被误伤（Issue #3265）。
+- `detail` 的显式 `--job-id` 与缓存命中值都按 `usable_job_id()` 归一：带首尾空白的 ID 不再发出带空白的平台请求，也不会把已招呼职位误判成未招呼（Issue #3266）。
+- `boss recommend` 的下一页命令现在同时写入信封 `hints.next_actions` 与 TTY 表尾 `more:` 提示，真人与 Agent 看到同一条翻页命令，`--with-score` 也一并保留（Issue #3267）。
+- 招聘者最近消息的归属判定改为 `known_ids` 命中优先：`from` / `to` 中属于本次请求的 uid 不再被未验证的顶层 uid 抢先覆盖；`{friendId: 消息}` 映射形状里值内的 `null` 也不再抹掉键推导出的会话 ID（Issue #3255）。
+- `hr chatmsg` 在平台称 `hasMore=true` 但本页没有可用 `mid` 时给出真人指引：不再静默停在半截历史，也不再暗示有可执行的下一页命令（Issue #3256）。
+- 面试时间的「点分」形态补齐完整数字边界：`明天下午3点100` 不再被截断成 `3:10` 并写入面试线索，越界时刻按无有效时间处理；`3点30` / `3点半` / `3:30` 等合法形态不变（Issue #3261）。
+- 采集行的标签 / 福利列表逐元素走 `safe_text` 归一：超过整数十进制上限的元素按缺失跳过，不再让一个坏字段把整个采集任务落成 `stopped` 并循环给出无效的 `crawl resume` 指引（Issue #3262）。
+- 浏览器内核探测读取驱动的 `revisionOverrides` 并按平台 special 目录名比对；缺少完成标记的目录不再被当成「缓存不可读」而把确定性缺失降级成 `warn`（Issue #3257）。
+- `doctor` 按 `--browser-source` 策略门控 CDP：`httpx-only` 下不探测 / 不报告 CDP 可用、不给出必然失败的登录与 CDP 指引；`auto` 等来源的既有诊断不变（Issue #3258）。
+
+## [3.9.47] - 2026-11-29
+
+### Fixed
+
+- 聊天快照的完整性判定与跨天 diff 身份同口径：同日先完整、后不完整观察时，显式空 `uid` 的观察行仍按 #1791 保留在快照里供分页合并，但当日旁车文件写 `{"complete": false}`；读取上一份快照时，含空 `uid` 行的基线不再被当成完整基线，次日完整导出不再把这些人误报「新增」（Issue #3230）。
+- `boss recommend` 不再把非 dict 载荷提前改写成 `{}`：平台把职位放在顶层数组时与向导同口径渲染，整页数据不再丢失且 `pagination.total` 与实际行数一致；`None` / 字符串 / 非对象元素等漂移仍按空列表处理（Issue #3232）。
+- 沟通列表重复页的截断标记改为「只有平台明确 `hasMore=false` 才算完整」：缺失 / `null` / `"true"` / `1` 等未知值保留早停但标记 `truncated: true`，`pipeline` / `digest` 不再把前缀当全量（Issue #3233）。
+- 招聘者聊天摘要的最近消息回退跳过空 `lastMsgInfo`：同一记录里合法的 `lastMessageInfo` 不再被空对象截断，`last_msg` / `msg_status` / `last_time` 不再全部丢失；状态回退同样跳过 `{}` / 布尔 / 浮点等不可用值，合法的 `status` 不再被压掉（Issue #3234、#3237）。
+- `merge_last_messages` 改为按字段应用来源优先级：摘要对象只覆盖它有可用值的字段，沟通列表行自带的 `lastMsg` / `lastTS` 不再被整条覆盖成 `null` 或替换成 `updateTime`（Issue #3236）。
+- 向导 `recruiter_chat_history` 改用与 `hr chatmsg` 相同的招聘者容器解析：空 `messageList` 在 CLI 与向导里都按明确空页处理，`msgList` 等招聘者容器在两个入口都能读出同一份消息（Issue #3235）。
+- 浏览器通道预派发阶段（`Runtime.evaluate` 之前）的本地 SQLite / `OSError` 在重抛原始异常时保留 `request_sent=False` 证据：写预约正确释放，不再把确定未发出的请求误报 `ACTION_UNCONFIRMED` 并永久占用 pending；`LOCAL_IO_ERROR` / `CACHE_BUSY` 的恢复指引保持不变（Issue #3240）。
+- `boss search --url` 只在不显式传 `--page` 时采用链接页码：显式 `--page 1` 不再被链接里的 `page=3` 静默覆盖，命令层与向导的优先级一致（Issue #3242）。
+- `--preset` 的筛选失效诊断改为按字段来源判断：命令行坏值不再被误报为预设问题，预设里的坏值即使同时传了其它筛选项也仍给出删除重建指引；`welfare` / `active` 同样纳入来源记录（Issue #3243）。
+- `boss history` 的 `securityId` / `lid` 与 `encryptJobId` 统一按可用标识符口径归一：布尔 / 浮点 / 空白串不再变成 `"True"` / `"False"` 伪 ID 并进入后继 `detail` / `apply` 提示，合法字符串与非零整数照常保留（Issue #3245）。
+- `preset list` 对语义上不可运行的预设也给出 `hints.corrupt` 与删除重建指引：空白关键词 / 未知筛选值不再以 `ok:true` 被推荐为 `search --preset`，`watch run --all` 的结构损坏与语义失效口径保持不变（Issue #3246）。
+- 聊天工具的整数身份与编码改为「实际调用 `str()` 再按 `ValueError` 判定」：恰好 4300 位的合法整数不再被位宽预检误杀，超过上限的整数仍按缺失处理，与 `safe_text` 口径一致（Issue #3247）。
+- `message_type_label` 对 JSON 解析出的 `NaN` / `Infinity` 按缺失归一，不再把 `nan` / `inf` 这类 Python 字面量写进聊天信封与 TTY（Issue #3248）。
+- 输出信封的 `json_safe_value` 归一改为实际 `str()` 判定整数上限：恰好 4300 位的合法整数不再被位宽阈值清成 `null`，同信封里的 `NaN` / `Infinity` 触发归一时也不会连带丢失大整数（Issue #3252）。
+
+## [3.9.46] - 2026-11-29
+
+### Fixed
+
+- 平台响应无法判定时按结果未知处理：布尔 `code` 的 `INTERNAL_ERROR` 加入 `_UNKNOWN_CODES`，`classify_platform_response` 不再释放 `greet` / `apply` 预约，同一职位下一次调用按 `ACTION_UNCONFIRMED` 拦下；向导 `_unwrap` 的写步骤同样记 `replay_safe: false`，`--resume` 不再重放结果未知的写请求（Issue #3225）。
+- `browser-source=httpx-only` 不再读取本地凭据：策略表的 `use_stored_credentials` 改为 `False`，与 `channels=()` 一致；未登录用户触发页面能力时按承诺返回 `BROWSER_DISABLED`，而不是先被引导去登录（Issue #3226）。
+- `boss agent run` 透传全局 `--browser-source`：自动化适配器构造 `BossRecruiterClient` 时带上来源，显式 `httpx-only` / `stored-cookie` 不再静默落回 `auto`，与其它命令同一份策略 fail-closed（Issue #3227）。
+
+## [3.9.45] - 2026-11-29
+
+### Fixed
+
+- 聊天身份与 raw 标识归一：`stable_uid(0)` 按缺失处理，系统消息（`from.uid=0`）不再被显示成我方发言，uid=0 的不同联系人不再共用身份 `"0"` 导致快照合并 / 分页去重丢行；`chatmsg --raw` 的 `message_id` 跳过容器 / 布尔 / 浮点 / 空白后继续回退 `msgId` / `messageId`；超长整数消息类型码按「其他」归一，不再抛 `ValueError` 让整批摘要失败（Issue #3220）。
+- 简历解析的载荷选择改为「按 `zpData` → `data` → 原文取第一个含可用 `geekDetailInfo` 的映射」：`zpData` 只有空内容、已解包正文带 `data` 兄弟键时不再解析成全空简历；`_first_str` 跳过纯空白串并返回 strip 后的值，空白 `degreeDesc` 不再遮蔽合法的 `degreeName`（Issue #3221）。
+- 爬取导入的稳定职位 ID 与 `usable_job_id` 同口径返回 strip 后的字符串：候选池已有 `" j1 "` 时爬取结果里的 `"j1"` 按同一职位去重，`existing_count` 不再失真、候选池不再重复插行（Issue #3222）。
+
+## [3.9.44] - 2026-11-29
+
+### Fixed
+
+- 沟通列表聚合的职位身份与 `usable_job_id` 同口径：数字型 `encryptJobId` 不再被当成缺失，同一联系人的不同数字职位不会被静默合并丢行；同值数字职位与字符串形态仍正常去重（Issue #3216）。
+- 端点配置加载的 `default_headers` 键与 lookups 同口径校验：损坏 YAML 里的非字符串键在导入期报带文件名的 `ValueError`，不再推迟到首次请求时以 `AttributeError` 崩溃（Issue #3217）。
+
+## [3.9.43] - 2026-11-29
+
+### Fixed
+
+- `-o` 的目录语法与超长路径归为参数错误：`--output out/`、`out/.`、`missing/..` 这类写法不再被 `Path()` 归一化后误判可写（此前会创建同名普通文件或先建空目录再失败），目标已存在且是目录时保持 `IS_DIRECTORY`，其余情形返回 `INVALID_PARAM` 并提示去掉结尾目录分隔符；超长文件名 / 路径的 `ENAMETOOLONG` 不再误报 `LOCAL_IO_ERROR`，改按参数错误提示缩短路径；命令层与向导导出契约表同步（Issue #3208）。
+- 联系人查找的重复页早停不再把不完整遍历报成确定不存在：只有显式 `hasMore=false` 才落 `CONTACT_NOT_FOUND`，数字 `1` / 字符串 `"true"` / 缺失按遍历结果未知处理，与空页分支及 `pagination` 的 unknown 口径一致（Issue #3210）。
+- 职位 ID 归一收口：`JobItem` / `JobDetail` 的 `job_id`、`job_url` 改用 `usable_job_id`，bool / 0 / 浮点 / 空白 / 容器不再变成 `"True"` 这类伪身份和不可用详情页 URL；`deduplicate_job_result` 对数值型 `encryptJobId` 参与去重，与字符串 `"123"` 视为同一职位，同时保留 `job_id` 字段的字符串回退语义（Issue #3211）。
+- 私有文件模块在宽松 umask 下收紧自建目录：`write_private_bytes` / `load_or_create_private_salt` 创建多级目录时，`pathlib.mkdir(parents=True)` 的中间层不传 mode（`0777 & ~umask`），逐层收紧不再复用「跳过世界可写目录」的守卫，本次新建的每一级都无条件收紧为 0700；既有共享目录（`/tmp` 类）与调用方已有目录仍不被改动（Issue #3213）。
+
+## [3.9.42] - 2026-11-29
+
+### Fixed
+
+- 向导取值归一补齐回退：结果菜单与职位详情面板不再被容器 / 布尔 / 空白等漂移值遮蔽 `jobName` / `brandName` / `encryptJobId` 等合法来源，标识字段统一跳过 0 / 布尔 / 空白；watch run 面板显示「命中」「已见」与新增职位，并可从结果菜单继续查看详情或投递（Issue #3205）。
+
+## [3.9.41] - 2026-11-29
+
+### Fixed
+
+- 职位 ID 归一统一拒绝漂移值：`job_card`（`show` / `detail` 浏览器兜底）与 `pipeline` / `digest` 的 `encryptJobId` 只接受 strip 后非空字符串或非零整数，bool / 0 / 浮点 / 空白串按缺失处理，不再产出 `"True"` / `"0"` / `"4.5"` 这类伪职位身份；`job_card` 列表元素里的布尔改用 JSON 字面量 `true` / `false`，与导出通道一致（Issue #3202）。
+- 聊天快照 diff 行序稳定且 `prev_date` 漂移不再渲染 `None`：`added` / `removed` / `new_unread` 按快照 / 页内顺序输出，不再随 `PYTHONHASHSEED` 抖动（JSON 信封与 Markdown「已消失」表同一顺序）；`prev_date` 为显式 null 或非字符串时与键缺失同口径归一为 `?`，导出文本不再出现 Python 字面量（Issue #3200）。
+
+## [3.9.40] - 2026-11-29
+
+### Fixed
+
+- 招聘者最近消息合并按时间取最新一条：同一联系人在 `userLastMsg` / 聊天页快照里返回多条消息时，不再固定取响应首条。此前平台按旧→新返回时 `hr chat` 与向导 `communication` 会展示旧消息和旧时间，Agent 可能对过期消息做跟进判断；没有可比时间戳时仍保持首个作为稳定兜底（Issue #3197）。
+- 自动化决策的候选人快照只使用候选人一侧文本：我方 follow_up / 问卷 / 自定义话术里的「沟通」「近期到岗」「隐私」等词不再计入候选人简历、意图与风险标记。此前默认话术即可把候选人自身 79 分的会话抬到 84 分越过自动执行阈值、自动发起 `exchange_contact`，反向的隐私话术则让会话永久 SKIPPED（Issue #3193）。
+- 面试时间提取识别候选人否定 / 取消语义：「明天下午3点不行」「没空」「去不了」「改到周五吧」不再生成该时刻的面试线索；最新消息明确取消且未给新时刻时停止向更旧消息回退，不再取用已作废的历史时间（Issue #3194）。
+- `crawl shortlist` 导入的标识字段与列表归一化同口径：`job_id` 只接受非空字符串或非零整数，`security_id` 只接受可发送文本，bool / 容器 / 浮点按缺失计入 `skipped_count`。此前 `safe_text()` 会把 `true`、dict 变成 `"True"` / `"{'a': 1}"` 这类伪主键，不同职位互相去重、重复行被静默计成已存在，伪 ID 落库后也无法用于后续请求（Issue #3185）。
+- `crawl status` / 已完成 run 的 `crawl resume` 对 `hook_results` 非对象元素按 `CACHE_RECORD_INVALID` 上报，与 `success` 非布尔同一契约。此前这类损坏记录被静默跳过并返回 `hooks=[]`，把本地记录损坏伪装成「没有 Hook 记录」（Issue #3186）。
+- 风控锁写入的后备位置与 stale 清理增加数据目录包含性校验：`data_dir/cache` 是指向另一个数据目录的符号链接时，不再顺着链接写入或删除对方的锁。此前 `write_lock(A)` 会清掉 `B` 的唯一后备锁，`B` 的新进程读到「未锁定」——风控硬边界 fail-open（Issue #3189）。
+- crawl 请求预算按列表节流上限（10 秒）应用等待下限：用户配置过小的 `request_wait_timeout` 不再让第 2 页起的请求在节流等待后、发出前超时，每次 resume 只能推进约一页（Issue #3190）。
+
+## [3.9.39] - 2026-11-29
+
+### Fixed
+
+- 自动化读取失败按平台码分类：401 / 7 走登录恢复指引、9 归为限流、121 与端点迁移按不可重试的 `INVALID_PARAM` / `ENDPOINT_DEPRECATED` 上报，5xx 与未知码仍按可重试网络错误处理。此前一律兜成 `NETWORK_ERROR` +「重试」，Agent 会对着过期登录态无界重跑，且不产生 action-log 事件（Issue #3176）。
+- 自动化状态与审计日志写入按 `backslashreplace` 落盘：平台失败文案含孤立代理字符时，`state.json` / `stop.json` / `action-log.jsonl` 不再因严格 UTF-8 编码失败。此前失败事件写不进日志、预派发的 `executing` 标记无法清理，下一轮会把平台的确定性拒绝误判成「结果未知」并打开熔断（Issue #3177）。
+- 本地 AI 回复在发送前校验为可发送的可见文本：纯零宽 / 格式字符、C0/C1 控制字符与 Unicode 双向控制符统一按「本地 AI 解析失败」降级到模板话术并转人工复核。此前这类回复会在置信度达标时被原样自动发给候选人（空白消息、请求体截断或显示方向伪造）；CRLF 会先归一为 LF，正常换行与 emoji 组合不受影响（Issue #3178）。
+- 自动化 `--limit` 预算只统计真正派发的会话：被在途门控跳过的队列行与「已完成、只做簿记」的行不再占名额。此前 `--limit 1` 下这些未产生平台写入的行会占满预算，其他候选人与扫描路径整轮空转（Issue #3182）。
+- 自动化 dry-run 报告体现真实运行的熔断状态：遗留 `executing` 队列行与未通知的 `verification-required` 标记预览时报告 `CIRCUIT_BREAKER_OPEN`，不再显示 `status=OK`；预览依旧不落 `stop.json`、不改队列（Issue #3182）。
+
+## [3.9.38] - 2026-11-28
+
+### Fixed
+
+- `CREATE_INTERVIEW_LEAD` 与其它自动化动作共用 `allowed_actions` 与 `auto_execute_threshold` 门控：此前面试线索绕过这两道检查，置信度低于阈值或空白名单时仍写 `interview-leads.csv` 并记 `AUTO_EXECUTED`，队列行还会被消费成 `executed`（Issue #3173）。
+- 自动化队列的 `platform` 归属键改为 fail-closed：`pending-actions.jsonl` / `human-review-queue.jsonl` 缺字段、空串或纯空白时按状态损坏上报。此前默认成 `""` 的 executing 行不参与在途认领，同候选人 pending 仍会在同一轮派发；pending 行被 `agent run` 静默跳过却被 `agent stats` 计数；`agent review approve` 也会生成这类不可处理的行（Issue #3171）。
+
+## [3.9.37] - 2026-11-28
+
+### Fixed
+
+- `ai` 命令族的位置参数提示统一用 `positional_hint` 拼接简历名与 security_id，并把 `--jd` / `--format` 放在位置参数之前：带前导 `-` 的简历名也能直接重放（Issue #3168）。
+- `crawl status` / `results` / `stop` / `resume` 的后继提示统一用 `positional_hint` 拼接 run_id，并把 `--background` / `--with-detail` / `--selector` 放在 run_id 之前：带前导 `-` 的 run_id 也能直接重放，不再被 click 当成选项或普通参数（Issue #3165）。
+
+## [3.9.36] - 2026-11-28
+
+### Fixed
+
+- 原子写入与 salt 创建的临时文件清理改为 best-effort：清理失败不再覆盖提交阶段的主错误，也不会让已经成功的写入被报成失败（Issue #3163）。
+
+## [3.9.35] - 2026-11-28
+
+### Fixed
+
+- 自动化 `write_state()` 不再把 `stop.json` 的关闭标记当作磁盘熔断已解除：`state.json` 仍打开的熔断会在下一次 checkpoint（含 dry-run）重建停止闩锁，只有显式 `agent run --resume` / `store.resume()` 能清除（Issue #3160）。
+
+## [3.9.34] - 2026-11-28
+
+### Fixed
+
+- 向导恢复指引统一走命令提示同源：损坏简历名带前导 `-` 时 `resume delete` 经 `--` 保护，缺失 crawl run 时补回本次 `--data-dir` 并保护 run_id（Issue #3155）。
+- 简历导出遇到本地写入失败时，`LOCAL_IO_ERROR` 的 `details` 保留 errno、`strerror` 与首行原因，不再只剩写死的“目录或权限”猜测（Issue #3156）。
+
+## [3.9.33] - 2026-11-28
+
+### Fixed
+
+- `chatmsg` 非直读路径的下一页提示改为选项在前、uid 位置参数经 `positional_hint` 放末尾；带前导 `-` 的 uid 也能原样重放，`--raw` 仍保留（Issue #3151）。
+
+## [3.9.32] - 2026-11-28
+
+### Fixed
+
+- 含 NUL 的输出路径在 lstat / stat 预检失败时保留 `EINVAL`、具体原因与 filename，不再把错误信封 message 变成 `[Errno None] None`（Issue #3149）。
+
+## [3.9.31] - 2026-11-28
+
+### Fixed
+
+- `force_refresh()` 在显式 `--cdp-url` 下也遵守 `browser-source` 策略：`stored-cookie` / `existing-browser` 遇到无可复用 CDP context 时不再新建匿名会话刷新并写回 stoken，而是按来源 fail-closed（Issue #3145）。
+
+## [3.9.30] - 2026-11-28
+
+### Fixed
+
+- `browser-source=httpx-only` 与 `--cdp-url` 同时出现时，来源策略的空通道白名单优先，只读请求不再误走浏览器并以 `BROWSER_DISABLED` 失败（Issue #3143）。
+
+## [3.9.29] - 2026-11-28
+
+### Fixed
+
+- `AutomationStore.read_state()` 不再让 `stop.json` 的关闭标记覆盖 `state.json` 里仍打开的熔断；`SafetyGuard` 与 `stop_reason_for()` 结论一致，显式 `resume` 可同时清除两份状态（Issue #3140）。
+
+## [3.9.28] - 2026-11-28
+
+### Fixed
+
+- MCP `boss_config` 的 `set` / `reset` 写中断不再提示核对 checkpoint 与平台实际结果，改为指引先用 `boss_config list` 核对本地配置；不产生平台写入（Issue #3137）。
+
+## [3.9.27] - 2026-11-28
+
+### Fixed
+
+- 自动回复的本地 AI 通道对 `ai_provider` / `ai_model` 类型漂移与纯空白 API key 改为模板降级，不再把 `str()` 后的坏值或非凭据发给本地服务（Issue #3134）。
+
+## [3.9.26] - 2026-11-28
+
+### Fixed
+
+- 向导 `ai_assist` 读取 `ai_base_url` 时的本地配置错误改为收口为不可自动重试的 `CONFIG_INVALID`，并给出 `ai config --base-url` 修复命令；不再让异常逃逸后被 runner 兜成可重试的 `NETWORK_ERROR`（Issue #3126）。
+- 向导 `ai_assist` 的 `ai_model` / `ai_provider` 类型漂移不再经 `str()` 变成看似合法的模型名发给服务商，改为与 `ai` 命令族同口径报不可重试 `CONFIG_INVALID`，并保留具体修复命令（Issue #3128）。
+- 向导 `ai_assist` 的纯空白 API key 改为按未配置处理，与 CLI `api_key_is_set()` 同口径，不再用空凭据发起必然失败的 AI 请求（Issue #3130）。
+- `ai local smoke` 同样把纯空白 API key 按未配置处理，不再发出请求后把错误兜成可重试 `AI_API_ERROR`（Issue #3132）。
+
+## [3.9.25] - 2026-11-28
+
 ### Fixed
 
 - AI 配置里手工写入的非字符串 `ai_base_url`（`0` / `False` / 空容器 / 数字）不再被真值判断当成未设置并静默回落到 provider 默认端点；读取时统一报带修复指引的本地配置错误，显式空串仍按未设置处理（Issue #3123）。
