@@ -4,6 +4,176 @@
 
 ## [Unreleased]
 
+## [3.9.74] - 2026-11-30
+
+### Fixed
+
+- `crawl stop` 在断点内容损坏（`params` / `hook_results` / 计数列）时不再拒绝写停止标记：控制路径改用轻量读取确认活跃态，先受理停止并以 `checkpoint_corrupt: true` 说明不能 resume；`crawl_runs.status` 增加枚举校验，未知状态（如 `"RUNNING"`）按记录损坏 fail-closed，不再被 `crawl status` 当成功透传或被 `crawl stop` 当成终态。wizard 的 `crawl_stop` action 同口径（Issue #3410）。
+
+## [3.9.73] - 2026-11-30
+
+### Changed
+
+- `ACCOUNT_RISK` 的 `hints.operator_actions` 增加「账号被限制或封禁属于平台侧判定，按平台官方客服 / 申诉流程处理；本工具不提供解封或绕过能力」，`docs/troubleshooting.md` / `.en.md` 的 code 36 小节同步说明；`evals` 新增 `operator_actions_contains` 判据，风控场景断言 Agent 转述该申诉指引（Issue #3403）。
+- `README.md` / `.en.md` 的技术选型段把「pytest（2900+ 项）」更新为「1.2 万项离线用例」，与当前全量门禁规模一致。
+
+## [3.9.72] - 2026-11-30
+
+### Changed
+
+- `docs/commands.md` / `.en.md` 说明信封 `command` 字段的三种历史取值风格：按完整字符串匹配、不按 CLI 拼写推断，新增取值由词汇表守卫约束（Issue #809）。
+- `llms.txt` / `demo/llms.txt` 的安装段补充官方 MCP Registry 条目与 GHCR 镜像，LLM 入口能直接给出两条现成分发路径。
+
+## [3.9.71] - 2026-11-30
+
+### Added
+
+- `boss login --keep-open-on-risk <秒>`：命中平台风控 / 安全页时，关闭扫码浏览器前保留窗口供本人查看；只保留窗口，不继续导航、不重试、不解锁，仅交互终端生效（Issue #863）。
+
+## [3.9.70] - 2026-11-30
+
+### Added
+
+- 项目网站页脚增加 Glama MCP 目录回链，补齐第三方目录收录所需的公开入口。
+
+### Changed
+
+- README 安装入口补充官方 MCP Registry 条目与 GHCR 发布镜像；Docker 文档与发版清单按 `v3.9.69` 实测更新镜像可见性口径。
+
+## [3.9.69] - 2026-11-30
+
+### Added
+
+- 新增 `server.json` 与发布工作流中的 GHCR 镜像 / 官方 MCP Registry 发布步骤；镜像带 `io.modelcontextprotocol.server.name` 所有权标签，Registry 条目使用 OCI 包，避免 PyPI 多入口与 `[mcp]` extra 在通用宿主里的启动歧义（#1113）。
+- 发布工作流的 PyPI 步骤改为 `uv publish --trusted-publishing automatic`：配置 trusted publisher 后走 OIDC 并上传 attestations，未配置时回退现有 token，不改变当前发布可用性（#1113）。
+
+## [3.9.68] - 2026-11-30
+
+### Changed
+
+- `ROADMAP` 不再复制逐版本发布清单，改为方向与已完成里程碑；README 增加 PyPI 版本 / CI 徽章与更新日志入口，并补充 Agent harness 定位（#3395）。
+
+### Fixed
+
+- `output.py` 现在也把没有口令段的 URL userinfo（`scheme://token@host`）遮成 `[REDACTED]@host`，token 型 base_url 不再从 `ai config` 的查看 / 更新信封泄露（Issue #3389）。
+- `ai config` 查看与 `ai local status` 在输出成功信封前统一校验 provider / model / base_url / temperature / max_tokens，类型或语法漂移按 `CONFIG_INVALID` 报出修复命令，不再「诊断健康、执行失败」（Issue #3390）。
+- 未知 provider 的错误回显按服务端错误体同一规则遮蔽 `sk-` / `ak-` / `rk-` 形态值，避免误填的密钥进入信封（Issue #3391）。
+
+## [3.9.67] - 2026-11-29
+
+### Fixed
+
+- `boss_hr_download_resume` 与 `boss_agent_stop` / `boss_agent_review_approve` / `boss_agent_review_reject` 的中断恢复文案改为核对本机输出文件 / 代理状态与复核队列，不再指向不存在的平台写入（Issue #3386）。
+
+## [3.9.66] - 2026-11-29
+
+### Fixed
+
+- `boss ai config` 在写任何密钥 / 配置前按本次更新后的有效 `ai_provider` 与 `ai_base_url` 完整预检：既有 provider 类型漂移时不再出现「报失败但新 key 已生效」，显式 `--provider` / `--base-url` 仍可修复漂移值（Issue #3376）。
+- 缺少 `scheme://` 的 base_url 错误回显同样剥离 `user:token@host`，凭据不再进入错误信封与终端（Issue #3377）。
+- AI 服务 HTTP 402（额度不足）按不可恢复的确定性失败上报，恢复指引指向充值或切换 provider；HTTP 200 错误体里的字符串状态码也参与归因（Issue #3378）。
+- `ai config --model` 与 `AIService` 统一 strip 模型名首尾空白，推理 / Kimi 模型不再因为空白走错参数分支（Issue #3379）。
+- `boss_chat` / `boss_export` / `boss_digest` / `boss_stats` 带本地输出参数（含 `chat --export` 不带 `-o` 的默认落盘）时超时 / 取消按写语义上报，不再承诺 `replay_safe=true`，恢复文案改为核对本机输出文件与聊天快照（Issue #3381）。
+- 候选池 / 预设 / watch / crawl 导入等只写本地 SQLite 的工具，超时恢复文案不再引导核对不存在的平台结果，改为先查对应的本机列表（Issue #3382）。
+- `mcp_args._build_args()` 在入口统一把显式 `null` 当作缺键，兼容导出的直接调用方不再拼出字面量 `"None"`（Issue #3383）。
+
+## [3.9.65] - 2026-11-29
+
+### Fixed
+
+- 缓存库单行 TEXT 存了非法 UTF-8 时不再升级成「整库损坏、备份后删库」：`job_desc` 删除该行按未命中处理，候选池 / 预设 / workflow / 简历关联列表把坏行计入 `corrupt` 或按 `CACHE_RECORD_INVALID` 上报，其余记录保持可见（Issue #3367）。
+- 共享 `zhipin:all` 预算的并发预留不再在第 10 个左右被误判为漂移并清空队列；一小时窗口内的合法排队槽位按顺序等待，只有超出窗口的远未来值仍按漂移自愈（Issue #3368）。
+- 向导 `shortlist` 步骤与 `boss shortlist list` 同口径，在 `data.corrupt` 带回无法解码的候选记录标识，不再静默隐藏坏行（Issue #3370）。
+- 向导的 `active` 搜索 / 导出 / watch 运行在非浏览器模式下也自动补上共享 `CrawlBudget` 节流回调，详情请求不再绕过跨进程预算（Issue #3371）。
+- 登录失败分类先判本地 IO 错误再看风控文本：路径里带 `risk` / `verify.html` / `security.html` 段的权限或磁盘错误不再被报成不可恢复的平台风控（Issue #3373）。
+
+## [3.9.64] - 2026-11-29
+
+### Fixed
+
+- 招聘自动化在动作派发后的本地状态写失败现在按 `LOCAL_STATE_WRITE_FAILED` 上报：提示先核对官方页面、不要自动重发，不再误报成可删除 `state.json` 重试的状态损坏（Issue #3361）。
+- `search` / `recommend` / `export` 的 `securityId` / `lid` 与 `encryptJobId` 同口径归一：bool / 浮点 / 容器 / 空白串不再变成 `"True"` 这类伪身份写进信封与索引缓存（Issue #3363）。
+
+## [3.9.63] - 2026-11-29
+
+### Fixed
+
+- 职位卡片的 `jobLabels` 漂移成单个字符串时按一条标签归一，不再让 `detail` / `show` / 向导的 `skills` 静默变空；纯空白的调用方 `lid` 不再遮蔽卡片里的合法值（Issue #3355）。
+- 私有目录创建先折叠词法 `..`，不再把已存在的祖先误判成新建目录并改成 0700，也不再留下多余的中间目录；`..` 跨越符号链接时按非法路径拒绝，不改变写入落点（Issue #3356）。
+- macOS 上被锁定（不可变旗标）的 `-o` 目标文件现在在 `inspect_output_path` 阶段返回 `TARGET_IMMUTABLE`，命令与向导都在平台请求和快照写入前给出对应恢复指引（Issue #3357）。
+
+## [3.9.62] - 2026-11-29
+
+### Fixed
+
+- 批准队列里的 `create_interview_lead` 不再被通用适配器消费成 `executed` 却不写 `interview-leads.csv`：队列行保持 pending 并给出扫描路径指引，避免面试线索静默丢失（Issue #3352）。
+
+## [3.9.61] - 2026-11-29
+
+### Fixed
+
+- 错误面板的 `Text` 行改用字面清洗内核，平台错误消息里的孤立代理项不再让 TTY 错误出口自身抛 `UnicodeEncodeError`；控制字符剥离与凭据脱敏不变（Issue #3349）。
+
+## [3.9.60] - 2026-11-29
+
+### Fixed
+
+- 向导回退菜单文本改用字面清洗内核，孤立代理项不再在 `click.echo` 写严格 UTF-8 终端时中断向导，控制字符与换行折叠语义不变（Issue #3346）。
+
+## [3.9.59] - 2026-11-29
+
+### Fixed
+
+- 向导 `ai_assist` 结果面板把 AI 服务返回文本与简历名按字面渲染前先剥离 ESC / OSC 控制字符与孤立代理项，与 #3337 的渲染口径一致；`display._literal_text` 提升为公开 `display.literal_text`（Issue #3340）。
+- 向导采集摘要把 `query` / 城市码回退值 / 页数与 `operator_actions` 按字面渲染前先剥离控制字符，run 数据里的 ESC / OSC 不再原样打到终端（Issue #3342）。
+- `_BaseHttpClient` 的默认 token 刷新判定与两个子类同口径：字符串业务码 `"37"` 也触发刷新，`37` 伴环境异常时不误判为过期（Issue #1426）。
+
+## [3.9.58] - 2026-11-29
+
+### Fixed
+
+- 单条 `greet` 对带严格 `request_sent=false` 证据的失败响应改报可重试的 `NETWORK_ERROR`，与已释放的本地预约和 `apply` / `batch-greet` 同口径，不再误报「结果未确认、勿直接重试」（Issue #3331）。
+- `favorites sync` 在批量刷新前把同展示身份的 BLOB 旧行归一为 TEXT，轮换的 `security_id` / `lid` 不再被静默跳过（Issue #3333）。
+- `shortlist annotate` 在写标签 / 备注前把同展示身份的 BLOB 旧行归一为 TEXT，旧库条目不再「看得到、改不了」（Issue #3335）。
+- 窄终端列表降级与表格路径同口径清洗外部文本：标题与单元格剥离 ESC / OSC 控制字符、清理孤立代理项，不再绕过 `escape_markup`（Issue #3337）。
+
+## [3.9.57] - 2026-11-29
+
+### Fixed
+
+- MCP 映射层在启动 CLI 前拒绝条件必填缺失：`boss_config action=set` 缺 `value`、输出路径缺配套 `format` 不再生成注定失败的 argv（Issue #3326）。
+- 候选池加入时把同展示身份的 BLOB 主键旧行原地归一为 TEXT，避免一次 `shortlist add` 产生重复行；损坏行提示改用解码后的标识，收藏状态拒绝浮点 / 布尔漂移（Issue #3328）。
+
+## [3.9.56] - 2026-11-29
+
+### Fixed
+
+- `detail` / `show` 的浏览器卡片兜底改用卡片稳定 `job_id` 查询招呼态，不再用会轮换的 `security_id` 把已招呼职位显示为未招呼（Issue #3323）。
+
+## [3.9.55] - 2026-11-29
+
+### Fixed
+
+- 平台响应 details 不再覆盖 `ACTION_UNCONFIRMED` 的 `replay_safe=false`，显式调用方的精确判定保持原契约（Issue #3319）。
+- 写操作的 `NETWORK_ERROR` / `UNKNOWN` 若带回结果未知标记，统一归一为不可重试的核对指引，不再同时给出「重试」与 `replay_safe=false`（Issue #3320）。
+
+## [3.9.54] - 2026-11-29
+
+### Fixed
+
+- 向导自动重试遇到超时 / 停止等控制信号时保留写前标记，`--resume` 不再重发结果未知的写请求；平台明确拒绝仍可重放（Issue #3315）。
+
+## [3.9.53] - 2026-11-29
+
+### Fixed
+
+- `ai config` 对不涉及端点的写操作先校验既有 `ai_base_url`，类型 / 语法漂移时不再留下已落盘的密钥或配置却返回失败信封；`--clear-base-url` 修复路径不受影响（Issue #3307）。
+- AI 调用遇到非字符串正文时按确定性响应错误上报，不再建议检查网络或密钥；`finish_reason=length` 即使正文是数组也保留截断提示（Issue #3308）。
+- `ai local import` 的 strict 登记表读取拒绝非对象行和非字符串字段，不再静默丢行或把 `null` 强转成路径后覆盖原登记（Issue #3309）。
+- `doctor --live-probe` 命中确定性代理配置错误后立即停止：不再建议必然失败的 `status --live`，也不再向第二个身份发探测，真人指引改为先修代理（Issue #3310）。
+- `config set low_risk_mode` 给出 `operating_mode` 的迁移命令，不再只报通用「修正参数」（Issue #3311）。
+- `config set request_budget_dir` 跟随指向目录的符号链接，仍拒绝指向普通文件的路径（Issue #3312）。
+
 ## [3.9.52] - 2026-11-29
 
 ### Fixed

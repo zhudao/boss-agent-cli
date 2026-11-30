@@ -21,6 +21,7 @@ from boss_agent_cli.ai.config import (
 	ai_text_setting,
 	normalize_base_url,
 	provider_endpoint,
+	validate_ai_settings,
 )
 from boss_agent_cli.ai.prompts import (
 	CHAT_COACH_PROMPT,
@@ -34,7 +35,7 @@ from boss_agent_cli.ai.prompts import (
 	RESUME_SUGGEST_PROMPT,
 	SUGGEST_KEYWORDS_PROMPT,
 )
-from boss_agent_cli.ai.service import AIService, AIServiceError, recovery_action_for
+from boss_agent_cli.ai.service import AIService, AIServiceError, mask_secret_like, recovery_action_for
 from boss_agent_cli.cache.store import CacheStore
 from boss_agent_cli.display import (
 	boss_command_for_ctx,
@@ -551,6 +552,13 @@ def ai_config_cmd(ctx: click.Context, provider: str | None, model: str | None, a
 	)
 	if not has_updates:
 		config = store.load_config()
+		# 诊断输出不能比执行路径更乐观：类型 / 语法漂移的配置在这里就按
+		# CONFIG_INVALID 拒绝，避免 ai reply 确定性失败而 ai config 报 ok（Issue #3390）。
+		try:
+			validate_ai_settings(config)
+		except AIConfigValueError as exc:
+			_ai_config_invalid(ctx, exc)
+			return
 		config["api_key_set"] = store.api_key_is_set()
 		config.pop("ai_api_key", None)
 		# 回显解析后的实际端点：只设 --provider 时 ai_base_url 是空的，
@@ -642,7 +650,12 @@ def ai_config_cmd(ctx: click.Context, provider: str | None, model: str | None, a
 			if provider == "custom":
 				message = "provider 'custom' 需要同时传 --base-url（自建 OpenAI 兼容端点）"
 			else:
-				message = f"未知 AI provider: {provider!r}，可选: {', '.join(sorted(PROVIDER_BASE_URLS))}"
+				# 用户常把 API key 误填进 --provider：回显前按与服务端错误体同一份
+				# 规则遮蔽 sk- / ak- / rk- 片段（Issue #3391）。
+				message = (
+					f"未知 AI provider: {mask_secret_like(provider)!r}，"
+					f"可选: {', '.join(sorted(PROVIDER_BASE_URLS))}"
+				)
 			handle_error_output(
 				ctx, "ai-config",
 				code="INVALID_PARAM",
@@ -673,7 +686,7 @@ def ai_config_cmd(ctx: click.Context, provider: str | None, model: str | None, a
 			)
 			ctx.exit(1)
 			return
-		updates["ai_model"] = model
+		updates["ai_model"] = model.strip()
 	if base_url is not None and clear_base_url:
 		handle_error_output(
 			ctx, "ai-config",
@@ -719,6 +732,27 @@ def ai_config_cmd(ctx: click.Context, provider: str | None, model: str | None, a
 		updates["ai_temperature"] = temperature
 	if max_tokens is not None:
 		updates["ai_max_tokens"] = max_tokens
+	# 写后回显 _strict_resolved_base_url 会解析 provider 与 base_url；任一项漂移
+	# 都会在密钥 / 配置已落盘后报失败，调用方可能据此重试写密钥（Issue #3307、
+	# #3376）。按「本次更新后的有效值」在任何写盘前完整预检一次；显式传入的
+	# --provider / --base-url 本身就是要修复的值，不按旧值拦截。
+	try:
+		existing_config = store.load_config()
+		# 必须用成员判断取有效值：``dict.get(key, default)`` 会先求值 default，
+		# 旧 provider 类型漂移时连修复命令都会被拒（Issue #3376）。
+		if "ai_provider" in updates:
+			effective_provider = updates["ai_provider"]
+		else:
+			effective_provider = ai_text_setting(existing_config, "ai_provider")
+		if "ai_base_url" in updates:
+			effective_base_url = updates["ai_base_url"]
+		else:
+			effective_base_url = ai_text_setting(existing_config, "ai_base_url")
+		effective_base_url = normalize_base_url(effective_base_url) if effective_base_url else None
+		provider_endpoint(effective_provider, effective_base_url)
+	except AIConfigValueError as exc:
+		_ai_config_invalid(ctx, exc)
+		return
 	# 先写密钥再写配置：反过来的话密钥写失败会留下「配置已改、密钥没变」的半截
 	# 更新，调用方按新配置继续用旧密钥（Issue #1967）。
 	if api_key is not None:

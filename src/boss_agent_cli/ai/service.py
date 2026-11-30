@@ -60,6 +60,10 @@ def recovery_action_for(exc: AIServiceError, default: str, *, config_command: st
 		return f"检查 API Key 是否有效、是否有该模型的权限：{config_command} --api-key <key>"
 	if status in (400, 404, 422):
 		return f"按错误信息核对模型名与请求参数：{config_command} --model <model>"
+	if status == 402:
+		# 欠费是确定性的账户状态，不是网络抖动：给充值 / 换 provider 指引，
+		# 且调用方按 recoverable=False 处理，不提示原样重试（Issue #3378）。
+		return "AI 账户额度不足：充值或切换 provider 后重试"
 	if status == 429:
 		return "已被限流或额度不足，稍后重试或检查账户额度"
 	if status is not None and status >= 500:
@@ -73,6 +77,7 @@ _PROXY_ENV_HINT = "HTTPS_PROXY / HTTP_PROXY / ALL_PROXY"
 
 def _request_params(model: str) -> tuple[str, bool]:
 	"""按模型名决定输出上限用哪个参数名，以及是否发送 temperature。"""
+	model = model.strip()
 	bare = model.rsplit("/", 1)[-1]
 	reasoning = bool(_OPENAI_REASONING_MODEL.match(bare))
 	token_param = "max_completion_tokens" if reasoning and "/" not in model else "max_tokens"
@@ -92,6 +97,15 @@ def _mask_api_key(text: str, api_key: str) -> str:
 		if len(fragment) >= _SECRET_FRAGMENT_MIN:
 			text = text.replace(fragment, "***")
 	return text
+
+
+def mask_secret_like(text: str) -> str:
+	"""遮掉文本里 sk- / ak- / rk- 形态的密钥片段（Issue #3391）。
+
+	服务端错误回显与「未知 provider」这类回显都要走同一份规则：`output` 的
+	文本脱敏只认 ``key=value`` / Bearer / URL userinfo，不认裸密钥。
+	"""
+	return _SECRET_LIKE.sub(lambda m: f"{m.group(1)}***" if m.group(1) else "***", text)
 
 
 def _error_detail(response: httpx.Response, api_key: str = "") -> str:
@@ -114,7 +128,7 @@ def _error_detail(response: httpx.Response, api_key: str = "") -> str:
 	if not isinstance(detail, str):
 		return ""
 	text = _mask_api_key(" ".join(detail.split()), api_key)
-	text = _SECRET_LIKE.sub(lambda m: f"{m.group(1)}***" if m.group(1) else "***", text)
+	text = mask_secret_like(text)
 	return text[:_ERROR_DETAIL_LIMIT]
 
 
@@ -125,7 +139,16 @@ def _embedded_status(body: Any) -> int | None:
 		return None
 	for key in ("code", "status"):
 		value = error.get(key)
-		if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
+		if isinstance(value, bool):
+			continue
+		if isinstance(value, str):
+			# 部分 OpenAI 兼容服务把状态码写成字符串（"402" / " 429 "）；
+			# 只接受三位数字，超长字符串不转 int（Issue #3378）。
+			text = value.strip()
+			if not text.isdigit() or len(text) > 3:
+				continue
+			value = int(text)
+		if isinstance(value, int) and 400 <= value <= 599:
 			return value
 	return None
 
@@ -144,7 +167,9 @@ class AIService:
 		# Normalize base_url: strip trailing slash
 		self.base_url = base_url.rstrip("/")
 		self.api_key = api_key
-		self.model = model
+		# 模型名首尾空白不是合法模型名：原样发送会被服务商拒绝，且会让
+		# _request_params 走错参数分支（Issue #3379）。
+		self.model = model.strip()
 		self.temperature = temperature
 		self.max_tokens = max_tokens
 
@@ -189,6 +214,9 @@ class AIService:
 			raise AIServiceError(
 				f"API 请求失败: HTTP {status}" + (f"（{detail}）" if detail else ""),
 				status_code=status,
+				# 402 欠费是确定性失败：原样重试不会成功，不能给可重试信号
+				# （Issue #3378）。
+				recoverable=status != 402,
 			) from exc
 		except httpx.RequestError as exc:
 			# 与状态错误分支同口径脱敏：异常文本里出现密钥时不原样带进信封（Issue #2254）。
@@ -250,12 +278,20 @@ class AIService:
 		except (KeyError, IndexError, TypeError) as exc:
 			raise AIServiceError(f"响应格式异常: {exc}") from exc
 		finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
-		if finish_reason == "length" and not content:
-			# 思考模型（vLLM --reasoning-parser、gpt-5 等）在思考阶段就耗尽上限时，正文为 null 或空串
+		if finish_reason == "length" and (not content or not isinstance(content, str)):
+			# 思考模型（vLLM --reasoning-parser、gpt-5 等）在思考阶段就耗尽上限时，
+			# 正文为 null / 空串 / 非文本容器；重试同一输入不会变长，要调大上限。
 			raise AIServiceError(
 				f"模型在输出正文前用完了 {token_param}={token_limit}（finish_reason=length）",
 				truncated=True,
 			)
 		if not isinstance(content, str):
-			raise AIServiceError(f"响应格式异常: 模型没有返回文本内容（finish_reason={finish_reason}）")
+			# 请求已成功返回，网关给出的是确定性的响应形态错误；原样重试不会成功，
+			# 不能再退化成「检查网络连接和密钥配置」（Issue #3308）。
+			raise AIServiceError(
+				f"响应格式异常: 模型没有返回文本内容（finish_reason={finish_reason}）",
+				code="AI_API_ERROR",
+				recoverable=False,
+				recovery_hint="服务端返回的正文不是文本，原样重试不会成功；请核对网关或模型的响应格式设置",
+			)
 		return content

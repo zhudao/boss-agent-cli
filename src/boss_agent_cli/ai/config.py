@@ -132,7 +132,15 @@ def _base_url_preview(text: str) -> str:
 	"""
 	prefix = text.split("?", 1)[0].split("#", 1)[0]
 	head, sep, tail = prefix.partition("://")
-	if sep and "@" in tail:
+	if not sep:
+		# 缺少 scheme 时也可能带 user:token@host（常见于漏写 https:// 的粘贴）。
+		# 只认第一个 / 之前的 @，避免把路径里的 @ 当凭据；与带 scheme 的分支
+		# 同口径只保留主机（Issue #3377）。
+		authority = prefix.split("/", 1)[0]
+		if "@" in authority:
+			return authority.rpartition("@")[2]
+		return prefix
+	if "@" in tail:
 		_, _, host = tail.rpartition("@")
 		return f"{head}{sep}{host}"
 	return prefix
@@ -220,6 +228,28 @@ def ai_float_setting(config: dict[str, Any], key: str, default: float, *, minimu
 	if parsed < minimum:
 		raise ValueError(f"AI 配置项 {key} 不能小于 {minimum}")
 	return parsed
+
+
+def validate_ai_settings(config: dict[str, Any]) -> None:
+	"""按执行路径的消费口径校验全部设置项（Issue #3390）。
+
+	``ai config`` 查看与 ``ai local status`` 是诊断入口：只做类型 / 语法检查，
+	不要求已配置。任何一处漂移都抛 ``AIConfigValueError``（数值项补修复命令），
+	让诊断与 ``ai reply`` 等执行路径给出同一个结论。
+	"""
+	ai_text_setting(config, "ai_provider")
+	ai_text_setting(config, "ai_model")
+	base_url = ai_text_setting(config, "ai_base_url")
+	if base_url:
+		normalize_base_url(base_url)
+	try:
+		ai_float_setting(config, "ai_temperature", 0.7)
+	except ValueError as exc:
+		raise AIConfigValueError(str(exc), recovery_hint="ai config --temperature 0.7") from exc
+	try:
+		ai_int_setting(config, "ai_max_tokens", 4096)
+	except ValueError as exc:
+		raise AIConfigValueError(str(exc), recovery_hint="ai config --max-tokens 4096") from exc
 
 
 _DEFAULT_CONFIG: dict[str, Any] = {

@@ -101,6 +101,16 @@ def strip_control(value: str) -> str:
 	return _CONTROL_CHARS.sub("", value)
 
 
+def literal_text(value: Any) -> str:
+	"""按字面写进 Rich ``Text`` 的外部文本：清理代理项并剥离控制字符。
+
+	``Text`` 不解析 markup，``str()`` 的超大整数 / 深嵌套容器也已在
+	``safe_text`` 收口；这里与 ``escape_markup`` 共用同一份清洗内核，只是
+	不做 markup 转义——转义反斜杠会原样显示在字面渲染里（Issue #3337）。
+	"""
+	return strip_control(sanitize_surrogates(safe_text(value)))
+
+
 def _keep_backslashes(segment: str) -> str:
 	"""标签之外的文本：给每处「反斜杠 + ``[``」多补一个反斜杠，抵消 Rich 的还原。"""
 	return _BACKSLASHED_BRACKET.sub(lambda match: f"{match.group(1)}\\[", segment)
@@ -718,8 +728,11 @@ def handle_error_output(
 		# 错误码同样按字面渲染（Issue #2246）：未注册的错误码可能是任意字符串，
 		# 且它会落在我们自己加的方括号里——markup 转义在标签内部不生效（`[X\\[bold]`
 		# 仍会被解析），所以整行改用 Text 组装，不经过 markup 解析。
+		# `Text` 出口也没有 `_SanitizingConsole` 之外的代理项清洗：平台错误消息
+		# 里的孤立代理项会在严格 UTF-8 终端抛 UnicodeEncodeError，让错误出口
+		# 本身崩掉（Issue #3349），所以按字面渲染前统一走 literal_text。
 		error_line = Text("error", style="red")
-		error_line.append(f" [{strip_control(str(code))}] {strip_control(safe_message)}")
+		error_line.append(f" [{literal_text(code)}] {literal_text(safe_message)}")
 		console.print(error_line)
 		if safe_recovery:
 			console.print(f"  [dim]recovery: {escape_markup(safe_recovery)}[/dim]", soft_wrap=True)
@@ -844,6 +857,25 @@ def handle_platform_error_output(
 			"38",
 		):
 			details = {**(details or {}), "platform_code": response.get("__cli_platform_code__", int(response["code"]))}
+	# 平台回传的 details 不能改写登记表已经钉死的结果未知契约；调用方显式传给
+	# envelope_error 的更精确判定（如只读步骤被中断、写请求未发出）不受影响。
+	if isinstance(details, dict):
+		details = dict(details)
+		spec = ERROR_CODES.get(code, {})
+		if spec.get("outcome_unknown") is True and spec.get("replay_safe") is False and details.get("replay_safe") is True:
+			details["replay_safe"] = False
+		# 写操作的网络错误若带回结果未知标记，不能同时保留「重试」恢复文案，
+		# 否则 Agent 按文案重放、按 replay_safe 停止，两条契约互相矛盾（Issue #3320）。
+		if not read_only and code in {"NETWORK_ERROR", "UNKNOWN", "INTERNAL_ERROR"} and (
+			details.get("outcome_unknown") is True or details.get("replay_safe") is False
+		):
+			code = "ACTION_UNCONFIRMED"
+			recoverable, recovery_action, risk_hints = platform_error_contract(
+				code, ctx=ctx, read_only=read_only, command=command
+			)
+			hints = {**(extra_hints or {}), **(risk_hints or {})} or None
+			details["outcome_unknown"] = True
+			details["replay_safe"] = False
 	handle_error_output(
 		ctx,
 		command,
@@ -1124,9 +1156,11 @@ def _render_simple_list_vertical(
 	"""窄终端降级：逐条纵向渲染字段，业务字段不会被压成空格（Issue #3046）。
 
 	值按字面写入 ``Text``（不经 markup 解析），与表格单元格同样只做
-	``cell_text`` 归一；超宽值交给终端折行，不做截断。
+	``cell_text`` 归一；超宽值交给终端折行，不做截断。``Text`` 不解析 markup
+	也不剥离控制字符，外部标题 / 字段必须先过 ``literal_text``，否则窄终端会
+	绕过表格路径的 ``escape_markup`` 清洗直接输出 ESC / OSC（Issue #3337）。
 	"""
-	console.print(Text(f"{title} ({len(items)})", style="bold"), soft_wrap=True)
+	console.print(Text(f"{literal_text(title)} ({len(items)})", style="bold"), soft_wrap=True)
 	for index, item in enumerate(items, 1):
 		block = Text()
 		for position, (header, key, style) in enumerate(columns):
@@ -1134,7 +1168,7 @@ def _render_simple_list_vertical(
 				block.append("\n")
 			block.append(f"{index}. " if position == 0 else "   ", style="dim")
 			block.append(f"{header}: ", style="bold")
-			block.append(cell_text(item.get(key)), style=style or None)
+			block.append(literal_text(cell_text(item.get(key))), style=style or None)
 		console.print(block, soft_wrap=True)
 
 
@@ -1571,6 +1605,7 @@ RISK_ERROR_CONTRACTS: dict[str, dict[str, Any]] = {
 		"operator_actions": [
 			"不要通过 CDP、patchright 或其他通道重试该操作",
 			"锁未解除时只使用本地辅助和离线状态命令；官方目标业务页恢复后由用户显式清除本地锁",
+			"账号被限制或封禁属于平台侧判定，按平台官方客服 / 申诉流程处理；本工具不提供解封或绕过能力",
 		],
 	},
 	"ENVIRONMENT_RISK": {

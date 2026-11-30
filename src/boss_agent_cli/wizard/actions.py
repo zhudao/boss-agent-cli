@@ -388,8 +388,12 @@ def execute_candidate_search(
 			if inputs.get(key) is not None:
 				extra[key] = inputs[key]
 	if browser_detail:
-		# CDP 模式：详情只走浏览器、串行，并按 CrawlBudget 间隔（wizard 等调用方没传节流时补上）
+		# CDP 模式：详情只走浏览器、串行。
 		extra["detail_channel"] = "browser"
+	if active or browser_detail:
+		# active 逐个查详情与 CDP 串行详情都要按 CrawlBudget 间隔。命令层
+		# search / export / watch 在两种模式下都传节流回调，向导此前只在浏览器
+		# 模式补，non-browser 的 active 会绕过跨进程共享预算（Issue #3371）。
 		if (
 			extra.get("before_detail_request") is None
 			and isinstance(cache, CacheStore)
@@ -1831,8 +1835,14 @@ def _candidate_digest(context: ActionContext, inputs: Mapping[str, Any], prior: 
 
 def _local_shortlist(context: ActionContext, inputs: Mapping[str, Any], prior: Mapping[str, Any]) -> StepResult:
 	with CacheStore(context.data_dir / "cache" / "boss_agent.db") as cache:
-		items = cache.list_shortlist()
-	return StepResult({"items": items, "total": len(items)})
+		items, corrupt = cache.list_shortlist_with_corrupt()
+	data: dict[str, Any] = {"items": items, "total": len(items)}
+	if corrupt:
+		# 与 `boss shortlist list` / `_local_resumes` / watch list 同口径
+		# （Issue #3370）：坏记录不能假装不存在，向导用户也要能拿到删除重建
+		# 指引，否则候选池里有一行永远读不出来而无人知道。
+		data["corrupt"] = corrupt
+	return StepResult(data)
 
 
 def _local_resumes(context: ActionContext, inputs: Mapping[str, Any], prior: Mapping[str, Any]) -> StepResult:
@@ -1951,6 +1961,7 @@ _EXPORT_OUTPUT_CONTRACTS: dict[OutputPathProblem, tuple[str, str]] = {
 	OutputPathProblem.NOT_REGULAR: ("INVALID_PARAM", "换一个普通文件路径后重试"),
 	OutputPathProblem.PARENT_NOT_DIR: ("LOCAL_IO_ERROR", "换一个父目录存在且可写的路径后重试"),
 	OutputPathProblem.NOT_WRITABLE: ("LOCAL_IO_ERROR", "换一个父目录可写的路径后重试"),
+	OutputPathProblem.TARGET_IMMUTABLE: ("LOCAL_IO_ERROR", "先解除目标文件的锁定（macOS 的不可变旗标）或换一个可写的文件名后重试"),
 	OutputPathProblem.UNEXPANDABLE_USER: ("INVALID_PARAM", "改用绝对路径或 ~/ 开头的当前用户路径"),
 	OutputPathProblem.FILENAME_NOT_UTF8: ("INVALID_PARAM", "改用合法 UTF-8 的文件名后重试"),
 	OutputPathProblem.TRAILING_SEPARATOR: ("INVALID_PARAM", "在 output 里给出完整文件名（去掉结尾的目录分隔符）"),
@@ -2002,6 +2013,8 @@ def _export_output_path(context: ActionContext, inputs: Mapping[str, Any], fmt: 
 		message = f"wizard export 的 output 文件名或路径超出文件系统上限，无法创建: {str(target)!r}"
 	elif problem is OutputPathProblem.NOT_WRITABLE:
 		message = f"wizard export 的 output 父目录不可写，无法创建输出文件: {str(target)!r}"
+	elif problem is OutputPathProblem.TARGET_IMMUTABLE:
+		message = f"wizard export 的 output 目标文件被锁定（不可变旗标），无法替换: {str(target)!r}"
 	else:
 		message = f"wizard export 的 output 无法创建父目录，某级父路径不是目录: {str(target)!r}"
 	raise WorkflowActionError(code, message, recovery_action=recovery_action)
@@ -3060,7 +3073,24 @@ def _crawl_stop(context: ActionContext, inputs: Mapping[str, Any], prior: Mappin
 	run_id = _require_run_id(inputs)
 	settle_reason = None
 	with CacheStore(context.data_dir / "cache" / "boss_agent.db") as cache:
-		run = cache.get_crawl_run(run_id)
+		try:
+			run = cache.get_crawl_run(run_id)
+		except CacheRecordInvalid:
+			# 先写后读（Issue #3410）：断点内容损坏不应挡住停止。轻量读取确认
+			# 仍是活跃态后先写停止标记，再按成功返回并提示不能 resume。
+			control = cache.get_crawl_run_control(run_id)
+			if control is None:
+				raise WorkflowActionError("CRAWL_RUN_NOT_FOUND", f"未找到 crawl run: {run_id}") from None
+			if control["status"] not in ("queued", "running"):
+				raise _crawl_run_finished_error(context, run_id, control["status"]) from None
+			accepted, stop_status = cache.stop_active_crawl_run(run_id)
+			if not accepted:
+				raise _crawl_run_finished_error(context, run_id, stop_status or control["status"]) from None
+			status_command = _hint_command(context, f"crawl status {positional_hint(run_id)}")
+			return StepResult(
+				{"run_id": run_id, "status": "stop_requested", "checkpoint_corrupt": True},
+				next_action=status_command,
+			)
 		if run is None:
 			raise WorkflowActionError("CRAWL_RUN_NOT_FOUND", f"未找到 crawl run: {run_id}")
 		# 与 `boss crawl stop` 同口径（Issue #1574 #1786 #2465）：终态任务上的
