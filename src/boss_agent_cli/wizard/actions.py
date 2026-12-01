@@ -68,7 +68,7 @@ from boss_agent_cli.services.pagination import (
 	export_page_budget,
 	list_pagination,
 )
-from boss_agent_cli.crawler.operations import crawl_status
+from boss_agent_cli.crawler.operations import crawl_status, crawl_stop_pending
 from boss_agent_cli.crawler.service import (
 	CrawlBudget,
 	CrawlBusyError,
@@ -1044,6 +1044,19 @@ def _unconfirmed_write_recovery(context: ActionContext, check_command: str | Non
 	return f"操作可能已生效：先用 {_hint_command(context, command)} 核对平台记录，不要自动重试"
 
 
+def _is_precheck_response(response: Any) -> bool:
+	"""响应是否标注了「写前只读预检失败」（``__cli_error_stage__: precheck``）。
+
+	招聘者客户端的 :meth:`BossRecruiterClient._chat_friend_lookup_failure` 与
+	``accept_resume_by_friend`` 在真正的写请求派发之前失败时打这条标记
+	（Issue #2597 / #3024 / #3447）。消费端只认精确的字符串值：缺失、其他
+	阶段名与类型漂移都按写语义处理（fail-closed）。
+	"""
+	if not isinstance(response, Mapping):
+		return False
+	return response.get("__cli_error_stage__") == "precheck"
+
+
 def _write_call(
 	context: ActionContext,
 	platform: Any,
@@ -1092,7 +1105,22 @@ def _write_call(
 	if control is not None:
 		control.begin_write(_unconfirmed_write_recovery(context, check_command))
 	try:
-		return _unwrap(platform, call(), fallback, context=context, write=True, check_command=check_command)
+		response = call()
+		# 客户端在写前只读阶段失败时会标注 `__cli_error_stage__: precheck`：
+		# 真正的写请求从未派发，预落的写标记必须撤销，响应按只读语义解包
+		# （限流 / 5xx 可重试），否则预检失败会被钉成「结果未知」且 --resume
+		# 拒绝重试一次从未发生的写（Issue #3449，与 CLI 侧 #3447 同口径）。
+		precheck = _is_precheck_response(response)
+		if precheck and control is not None:
+			control.clear_write()
+		return _unwrap(
+			platform,
+			response,
+			fallback,
+			context=context,
+			write=not precheck,
+			check_command=check_command,
+		)
 	except BaseException as exc:
 		if provably_unsent is not None and provably_unsent(exc) and control is not None:
 			control.clear_write()
@@ -2483,6 +2511,21 @@ def _crawl_outcome_result(outcome: Any, cache: CacheStore | None = None) -> Step
 		f"crawl status {positional_hint(outcome.run_id)}",
 		data_dir=getattr(outcome, "data_dir", None),
 	)
+	# 执行器可能先因节流等待或整体超时自行退出，把未消费的停止标记留在行上：
+	# timeout_stopped / throttle_stopped 的 resume 指引同样会 clear_stop=True
+	# 撤销用户的停止请求（Issue #2482 / #3421 同口径）。控制行读不出来时按
+	# 有标记保守处理，宁可不给 resume。
+	stop_pending = False
+	if cache is not None and outcome.status in {"stopped", "workflow_stopped", "timeout_stopped", "throttle_stopped"}:
+		stop_pending = crawl_stop_pending(cache, str(outcome.run_id))
+	if stop_pending and outcome.status in {"timeout_stopped", "throttle_stopped"}:
+		raise WorkflowActionError(
+			"WORKFLOW_STOPPED",
+			"crawl 已按停止请求结束",
+			recoverable=False,
+			recovery_action=status_command,
+			details=_crawl_partial_details(data),
+		)
 	if outcome.status == "timeout_stopped":
 		raise WorkflowActionError(
 			"WORKFLOW_TIMEOUT",
@@ -2982,6 +3025,12 @@ def _crawl_status(context: ActionContext, inputs: Mapping[str, Any], prior: Mapp
 					f"或用 {_hint_command(context, 'crawl start <query>')} 新建任务"
 				),
 			) from exc
+		# 终结态的状态数据不回显 stop_requested（_with_executor_state 提前返回）：
+		# throttle_stopped 的 resume 提示要用轻量读取确认没有未消费的停止标记。
+		stop_pending = False
+		if data.get("status") == "throttle_stopped":
+			control = cache.get_crawl_run_control(run_id)
+			stop_pending = bool(control is not None and control["stop_requested"])
 	# 风控暂停时 CLI `boss crawl status` 只给人工解锁步骤，不放 resume 到
 	# next_actions：风险锁会先于浏览器构造阻断恢复，直接照 resume 重试只会
 	# 再次撞锁（Issue #3053，与 #1405 同口径）。
@@ -3002,6 +3051,12 @@ def _crawl_status(context: ActionContext, inputs: Mapping[str, Any], prior: Mapp
 			next_action = _hint_command(context, f"crawl stop {positional_hint(run_id)}")
 		else:
 			next_action = _hint_command(context, f"crawl resume --background {positional_hint(run_id)}")
+	if data.get("status") == "throttle_stopped" and not stop_pending:
+		# 与 CLI `crawl status` 同口径：共享请求预算等待超时后 resume 可从断点
+		# 继续。有未消费的停止标记时不能提示 resume——它会先清除标记，跟随指引
+		# 就等于撤销用户已受理的停止请求（Issue #2482 同口径）。后台恢复与上面
+		# 的 stale / 排队超时分支一致，调用方用 crawl status 跟进进度。
+		next_action = _hint_command(context, f"crawl resume --background {positional_hint(run_id)}")
 	return StepResult(data, next_action=next_action)
 
 

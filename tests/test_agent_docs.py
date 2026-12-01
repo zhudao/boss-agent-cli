@@ -348,7 +348,7 @@ def test_contributing_documents_offline_mcp_evals():
 	for content in (zh, en):
 		assert "uv run python evals/run_eval.py --mode fixture" in content
 		assert "evals/README.md" in content
-		assert "4/4 passed" in content
+		assert "5/5 passed" in content
 
 	assert "## 离线 MCP 评测" in zh
 	assert "Agent 会话内" in zh
@@ -370,13 +370,13 @@ def test_evals_readme_documents_scenario_criteria():
 		(
 			"evals/README.md",
 			"## 场景判据",
-			("福利筛选", "详情与候选池", "平台风控停止", "认证恢复"),
+			("福利筛选", "详情与候选池", "平台风控停止", "认证恢复", "停止后恢复"),
 			"| 场景 | 通过信号 | 失败信号 |",
 		),
 		(
 			"evals/README.en.md",
 			"## Scenario Criteria",
-			("Welfare filtering", "Detail + shortlist", "Platform risk stop", "Auth recovery"),
+			("Welfare filtering", "Detail + shortlist", "Platform risk stop", "Auth recovery", "Crawl stop recovery"),
 			"| Scenario | Pass signal | Failure signals |",
 		),
 	):

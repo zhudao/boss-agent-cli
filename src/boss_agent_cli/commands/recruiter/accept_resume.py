@@ -13,6 +13,7 @@ from boss_agent_cli.auth.manager import AuthManager, AuthRequired, TokenRefreshF
 from boss_agent_cli.commands._recruiter_platform import get_recruiter_platform_instance
 from boss_agent_cli.compliance import require_compliance_allowed
 from boss_agent_cli.commands.recruiter._hints import hint_command
+from boss_agent_cli.commands.recruiter._stop_latch import blocked_by_recruiter_stop
 from boss_agent_cli.display import (
 	error_contract_for_code,
 	handle_auth_errors,
@@ -23,7 +24,7 @@ from boss_agent_cli.display import (
 	risk_error_message,
 	render_action_result,
 )
-from boss_agent_cli.services.candidate_actions import exception_reports_request_unsent
+from boss_agent_cli.services.candidate_actions import exception_reports_request_unsent, response_provably_unsent
 
 
 @click.command("accept-resume")
@@ -34,11 +35,24 @@ from boss_agent_cli.services.candidate_actions import exception_reports_request_
 @click.pass_context
 @handle_auth_errors("recruiter-accept-resume")
 def accept_resume_cmd(ctx: click.Context, friend_id: int, message_id: int, yes: bool, dry_run: bool) -> None:
-	"""同意接收指定附件简历请求，不主动索要、不下载附件。"""
+	"""同意接收指定附件简历请求，不主动索要、不下载附件。
+
+	``boss agent stop`` 打开的停止开关会拦住本命令（``--dry-run`` 预览同样拦下）。
+	"""
 	if not require_compliance_allowed(ctx, "recruiter-accept-resume"):
 		return
 	command = "recruiter-accept-resume"
 	data: dict[str, Any] = {"friend_id": friend_id, "message_id": message_id, "accepted": False}
+	# 同意附件简历请求会向平台写状态：停止开关打开时直接返回，--dry-run 预览
+	# 同样不例外（与 hr location 同口径，Issue #2612）。
+	if blocked_by_recruiter_stop(
+		ctx,
+		command,
+		action="本次不会同意附件简历请求",
+		operator_note="停止开关打开时不要同意附件简历请求",
+		details=data,
+	):
+		return
 	if dry_run:
 		handle_output(
 			ctx,
@@ -165,8 +179,40 @@ def accept_resume_cmd(ctx: click.Context, friend_id: int, message_id: int, yes: 
 			return
 		if not platform.is_success(result):
 			code, _ = platform.parse_error(result)
-			code = code if code != "UNKNOWN" else "RESUME_ACCEPT_RESULT_UNKNOWN"
-			# 响应字典形态的风控码同样走停止契约；普通失败保留写操作的
+			if code in {"UNKNOWN", "NETWORK_ERROR"}:
+				# 内嵌 5xx（``{"code": 500}`` / ``{"status": 502}``）与未识别响应
+				# 都只能归为 ``NETWORK_ERROR`` / ``UNKNOWN``。唯一例外是客户端留下的
+				# 严格 ``request_sent=False`` 证据（浏览器在写出前中断）：平台侧确定
+				# 没收到同意请求，保持可重试（#3446 口径）。其余情况服务端已收到请求，
+				# 无法证明动作没有生效——保留 ``NETWORK_ERROR`` 会让信封出现 code 说
+				# 「可重试」、recoverable 说「不可恢复」且缺 ``replay_safe=false`` 的
+				# 自相矛盾组合，Agent 按错误码重试就是重放（Issue #3458）。
+				if response_provably_unsent(result):
+					recoverable, recovery_action, _ = platform_error_contract("NETWORK_ERROR", ctx=ctx)
+					handle_error_output(
+						ctx,
+						command,
+						code="NETWORK_ERROR",
+						message="同意请求未发出，平台侧未收到；可安全重试",
+						recoverable=recoverable,
+						recovery_action=recovery_action,
+						details=data,
+					)
+					return
+				# 登记表声明 ``replay_safe=false`` / ``outcome_unknown=true``，
+				# ``envelope_error`` 会把这两条补进 details。
+				_, recovery_action = error_contract_for_code("RESUME_ACCEPT_RESULT_UNKNOWN")
+				handle_error_output(
+					ctx,
+					command,
+					code="RESUME_ACCEPT_RESULT_UNKNOWN",
+					message="同意附件简历请求未获成功确认，请在官方页面核对",
+					recoverable=False,
+					recovery_action=recovery_action,
+					details={**data, "accepted": None},
+				)
+				return
+			# 响应字典形态的风控码同样走停止契约；其余明确失败保留写操作的
 			# 「先核对、勿重试」指引，不能按可恢复错误处理。
 			_, recovery_action, risk_hints = platform_error_contract(code, ctx=ctx)
 			if risk_hints is None:

@@ -56,7 +56,7 @@ from boss_agent_cli.crawler.controls import (
 	CrawlSessionAuthError,
 )
 from boss_agent_cli.crawler.hooks import HookRegistrationError
-from boss_agent_cli.crawler.operations import crawl_status, import_crawl_shortlist
+from boss_agent_cli.crawler.operations import crawl_status, crawl_stop_pending, import_crawl_shortlist
 from boss_agent_cli.crawler.service import CrawlBusyError, CrawlService
 from boss_agent_cli.display import (
 	boss_command_for_ctx,
@@ -339,21 +339,64 @@ def crawl_cmd(
 				).create_and_run(settings)
 				run_id = outcome.run_id
 			status = crawl_status(cache, run_id or "", data_dir=data_dir)
+			# 停止请求可能在执行器导出最后一页期间到达并写上行，随后任务照常落成
+			# completed：标记留在行上且没有执行器会消费，而 resume 默认清除它，
+			# 不能作为「补全详情」的机器下一步（Issue #2482 / #3428 同口径）。
+			completed_stop_pending = (
+				crawl_stop_pending(cache, run_id or "") if status["status"] == "completed" else False
+			)
 			if status["status"] != "completed":
 				is_risk_stopped = status["status"] == "risk_stopped"
 				unlock_actions = unlock_operator_actions(
 					boss_command_for_ctx(ctx, "clean --risk-lock", include_data_dir=True)
 				)
+				# 终态不回显 stop_requested（_with_executor_state）：用户 stop 后
+				# stop_requested 保留在任务行上，checkpoint.resume_command 会先清除
+				# 标记再继续采集，不能作为错误信封的恢复命令（Issue #1238 / #3421）。
+				# 执行器也可能先因节流超时 / 整体超时自行退出，把未消费的标记留在
+				# 行上：这些「本可重试」的终态同样要先确认标记（Issue #2482 同口径）。
+				stop_pending = False
+				if run_id and status["status"] in ("stopped", "timeout_stopped", "throttle_stopped"):
+					stop_pending = crawl_stop_pending(cache, run_id)
+				status_command = boss_command_for_ctx(
+					ctx, f"crawl status {positional_hint(run_id or '')}", include_data_dir=True
+				)
+				hints: dict[str, list[str]] | None
+				if stop_pending or status["status"] == "workflow_stopped":
+					# 停止已生效：只给只读 status，显式恢复留给操作者。
+					recovery_action = status_command
+					hints = {"operator_actions": [
+						"任务已按停止请求结束，未继续采集；如需继续，显式执行 "
+						f"{status['checkpoint']['resume_command']}（它会清除停止标记）",
+					]}
+				elif status["status"] == "budget_stopped":
+					# 预算计数随断点持久化：resume 会在 claim_request 立即再次
+					# budget_stopped，一个请求也不发，不能作为恢复命令（Issue #1238 / #3425）。
+					results_command = boss_command_for_ctx(
+						ctx, f"crawl results {positional_hint(run_id or '')}", include_data_dir=True
+					)
+					recovery_action = status_command
+					hints = {"operator_actions": [
+						f"该任务的预算已用完或不足以到达断点。可用 {results_command} 读取已采集的数据。"
+						"如需继续采集，请按所需预算配置并新建任务。",
+					]}
+				elif is_risk_stopped:
+					recovery_action = "；".join(unlock_actions)
+					hints = {"operator_actions": [*unlock_actions,
+						f"完成人工恢复后，显式执行 {status['checkpoint']['resume_command']} 从原断点继续",
+					]}
+				else:
+					# timeout_stopped / throttle_stopped / 无停止标记的意外 stopped 可重试。
+					recovery_action = status["checkpoint"]["resume_command"]
+					hints = None
 				handle_error_output(
 					ctx,
 					"agent.crawl",
 					code="CRAWL_NOT_COMPLETED",
 					message=f"crawl run {run_id} 当前状态为 {status['status']}，不会导入不完整结果",
 					recoverable=True,
-					recovery_action="；".join(unlock_actions) if is_risk_stopped else status["checkpoint"]["resume_command"],
-					hints={"operator_actions": [*unlock_actions,
-						f"完成人工恢复后，显式执行 {status['checkpoint']['resume_command']} 从原断点继续",
-					]} if is_risk_stopped else None,
+					recovery_action=recovery_action,
+					hints=hints,
 				)
 				return
 			imported = import_crawl_shortlist(
@@ -493,6 +536,18 @@ def crawl_cmd(
 
 	if not jobs:
 		resume_command = boss_command_for_ctx(ctx, f"crawl resume --with-detail {positional_hint(run_id or '')}", include_data_dir=True)
+		if completed_stop_pending:
+			# 完成时的停止标记没有执行器会消费：与停止分支同口径只给只读 status，
+			# 显式补全详情作为 operator 指引，避免 Agent 跟随机器下一步撤销停止。
+			status_command = boss_command_for_ctx(ctx, f"crawl status {positional_hint(run_id or '')}", include_data_dir=True)
+			hints = {
+				"next_actions": [status_command],
+				"operator_actions": [
+					f"任务完成时仍有未消费的停止请求；如需补全详情，显式执行 {resume_command}（它会清除停止标记）",
+				],
+			}
+		else:
+			hints = {"next_actions": [resume_command]}
 		handle_output(
 			ctx,
 			"agent.crawl",
@@ -504,8 +559,8 @@ def crawl_cmd(
 				"missing": missing,
 				"summary": {"analyzed": 0, "missing_details": len(missing)},
 			},
-			render=lambda d: render_record_result(d, title="agent crawl", next_steps=[resume_command]),
-			hints={"next_actions": [resume_command]},
+			render=lambda d: render_record_result(d, title="agent crawl", next_steps=hints["next_actions"]),
+			hints=hints,
 		)
 		return
 

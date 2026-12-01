@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "boss-agent-cli"
-version = "3.9.74"
+version = "3.9.86"
 description = "AI Agent 专用的 BOSS 直聘求职 CLI 工具"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -258,6 +258,7 @@ module = [
 	"boss_agent_cli.commands.recruiter",
 	"boss_agent_cli.commands.recruiter._hints",
 	"boss_agent_cli.commands.recruiter._render",
+	"boss_agent_cli.commands.recruiter._stop_latch",
 	"boss_agent_cli.commands.recruiter.applications",
 	"boss_agent_cli.commands.recruiter.candidates",
 	"boss_agent_cli.commands.recruiter.chat",

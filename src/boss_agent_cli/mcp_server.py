@@ -285,6 +285,16 @@ _DRY_RUN_DEFAULT_TOOL_NAMES = frozenset({"boss_agent_run", "boss_agent_train"})
 
 _WRITE_INTERRUPT_RECOVERY = "检查本地 checkpoint 与平台实际结果，再显式恢复；未确认的写操作不要直接重试"
 _READ_INTERRUPT_RECOVERY = "只读命令已中断，不产生平台写入；如仍需结果，可按原参数重新调用"
+#: ``hr resume`` 没有本地 checkpoint 可核对，且 ``boss_view_geek`` 声明
+#: ``effect: unknown`` / ``replay_safe: false``：重复查看会再次消耗查看额度，
+#: 不能按通用只读文案让 Agent 直接按原参数重新调用（Issue #3443）。
+_HR_RESUME_VIEW_INTERRUPT_RECOVERY = (
+	"简历查看已中断；boss_view_geek 声明 effect: unknown，重复查看会再次消耗查看额度。"
+	"先在官方页面确认该简历是否已打开，再决定是否重新查看"
+)
+_HR_RESUME_EXCHANGE_INTERRUPT_RECOVERY = (
+	"联系方式交换已中断；先在会话中核对是否已出现交换请求，再决定是否重试"
+)
 _EXPORT_READ_INTERRUPT_RECOVERY = "导出已中断，不产生平台写入；可减少 count 或收窄筛选范围后重试"
 _FILTER_READ_INTERRUPT_RECOVERY = (
 	"只读命令已中断，不产生平台写入；福利 / 活跃度筛选可能逐条查详情，可缩小筛选范围后重试。"
@@ -372,6 +382,13 @@ def _write_interrupt_recovery(args: tuple[str, ...]) -> str:
 	if args[:2] == ("hr", "download-resume"):
 		# 只做平台读取 + 本地落盘，与 resume export 同形。
 		return _LOCAL_RESUME_EXPORT_INTERRUPT_RECOVERY
+	if args[:2] == ("hr", "resume"):
+		# 查看与 --exchange 都按写处理：view_geek 的 effect 是 unknown。
+		return (
+			_HR_RESUME_EXCHANGE_INTERRUPT_RECOVERY
+			if _hr_resume_requests_exchange(args)
+			else _HR_RESUME_VIEW_INTERRUPT_RECOVERY
+		)
 	if args[:2] == ("agent", "stop"):
 		return _LOCAL_AGENT_STOP_INTERRUPT_RECOVERY
 	if args[:3] in {("agent", "review", "approve"), ("agent", "review", "reject")}:
@@ -520,6 +537,32 @@ def _option_value(args: tuple[str, ...], flag: str) -> str | None:
 	return None
 
 
+#: `hr resume` 中带取值的选项：扫描 `--exchange` 时必须跳过它们的取值。
+_HR_RESUME_VALUE_OPTIONS = frozenset({"--job-id", "--security-id", "--type", "--uid", "--gid", "--friend-id"})
+
+
+def _hr_resume_requests_exchange(args: tuple[str, ...]) -> bool:
+	"""`hr resume` 的 argv 是否真的走 `--exchange` 写分支。
+
+	`--security-id --exchange` 里的 `--exchange` 是 security_id 的取值，`-- ...
+	--exchange` 里的 `--exchange` 是关键词位置参数（geek_id）——两种都不是交换
+	开关，按子串 / 全 argv 扫描会把只读查看误报成交换请求，超时后建议核对一次
+	不存在的交换（Issue #3446，与 `_option_region` 的 #2176 同口径）。
+	"""
+	region = _option_region(args)
+	index = 0
+	while index < len(region):
+		token = region[index]
+		if token == "--exchange":
+			return True
+		if token in _HR_RESUME_VALUE_OPTIONS:
+			# 跳过选项本身及其取值：取值恰好是连字符开头时不能当成开关。
+			index += 2
+			continue
+		index += 1
+	return False
+
+
 def _int_option(args: tuple[str, ...], flag: str, default: int) -> int | None:
 	"""解析整数选项：缺省取 ``default``，显式值非法时返回 None（回退默认超时）。"""
 	raw = _option_value(args, flag)
@@ -621,7 +664,7 @@ def _estimated_requests(args: tuple[str, ...]) -> int | None:
 			return _HR_CHAT_ACTION_REQUESTS
 		if subcommand == "resume":
 			# 只有 --exchange 走聊天页动作；其余形态只查一次在线简历。
-			if "--exchange" in _option_region(args):
+			if _hr_resume_requests_exchange(args):
 				return _HR_CHAT_ACTION_REQUESTS
 			return None
 		if subcommand == "location":

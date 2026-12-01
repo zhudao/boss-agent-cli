@@ -4,6 +4,88 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `hr accept-resume` 写端点响应体内嵌 5xx 不再输出自相矛盾的信封：平台在 HTTP 200 信封里回传 `{"code": 500}` / `{"status": 502}` 时，命令层把 `parse_error` 的 `NETWORK_ERROR` 原样保留，却写死 `recoverable=false` + 「不要自动重试」，`details` 也缺 `replay_safe` / `outcome_unknown` —— code 说可重试、信封说不可恢复，Agent 按错误码跟随就会重放一次可能已生效的同意操作。这是 #3446 写命令家族里唯一漏掉的入口（它不走 `handle_platform_error_output`，而是手工拼装信封）。现在未识别响应与内嵌 5xx 统一映射为 `RESUME_ACCEPT_RESULT_UNKNOWN`（登记表声明 `replay_safe=false` / `outcome_unknown=true`，由 `envelope_error` 补齐）；客户端留下严格 `request_sent=False` 证据（浏览器写出前中断）时仍按可重试的 `NETWORK_ERROR` 输出（Issue #3458，与 #3446 / #3450 同口径）。
+
+## [3.9.86] - 2026-12-01
+
+### Fixed
+
+- `hr location` 发送响应内嵌 5xx（`{"code": 500}` / `{"status": 502}` 或数字串形态）不再被当成明确业务失败：此前 `_has_explicit_failure_code` 把数字 5xx 归为业务错，释放本地预约后返回可重试的 `NETWORK_ERROR` + 「重试」，Agent 跟随即重发一次可能已生效的地点卡，且预约已删、重复发送守卫失效。现在 5xx 按无明确失败码同口径保留 pending，返回不可重试的 `LOCATION_RESULT_UNKNOWN` 并指向 `hr chatmsg <friend_id>` 核对；真正的业务失败码仍释放预约，`request_sent=False` 证据仍按可重试并释放（Issue #3450，与 #3279 / #3446 同口径）。
+- 写端点响应体内嵌 5xx 不再报成可重试的 `NETWORK_ERROR`：平台在 HTTP 200 信封里回传 `{"code": 500}` / `{"status": 502}` 时，CLI 出口缺少向导 `_classify_action_error` 自 #2316 起的「写 + `NETWORK_ERROR` → `ACTION_UNCONFIRMED`」规则，`hr resume`（查看与 `--exchange`）、`hr reply`、`hr request-resume`、`hr jobs online|offline`、求职者 `exchange` / `mark` 都拿到 `recoverable=true` + 「重试」，跟随就会重放一次可能已生效的写。现在 `handle_platform_error_output` 新增显式 `write_response` 标记：写响应内嵌 5xx 一律返回 `ACTION_UNCONFIRMED`（`recoverable=false`、`details.replay_safe=false`），`hr resume` 查看分支额外提示重复查看会再次消耗查看额度，职位上下线指向 `hr jobs list` 核对而不是不存在的会话；客户端留下严格 `request_sent=False` 证据（浏览器写出前中断）时不升级（Issue #3446）。
+- 写前只读预检失败不再被误报成写语义：招聘者聊天页动作、`hr location`、求职者 `exchange` / `mark` 的 `friend_detail` / 沟通列表预检失败此前未声明只读，未识别响应会被改写成「结果未知」，让 Agent 去核对一次从未发生的写。现在 `_chat_friend_lookup_failure` 带 `__cli_error_stage__: precheck`，命令层按只读契约输出（限流 / 5xx 可重试），`recruiter-location` 的发送前详情读取、`_contact_lookup` 的沟通列表失败和 `batch-greet` 的搜索阶段同样显式 `read_only_operation=True`（Issue #3446）。
+- 向导写动作识别客户端在写前只读阶段留下的 `__cli_error_stage__: precheck` 标记：`_write_call` 在发请求前已预落「结果未知」写标记，但响应路径此前不看这条标记，招聘者聊天页写动作（`recruiter_reply` / `recruiter_request_resume` / `recruiter_exchange_contact`）的 `friend_detail` 预检失败会被「写 + `NETWORK_ERROR` → `ACTION_UNCONFIRMED`」规则升级成结果未知、`replay_safe=false`，`--resume` 拒绝重试一次从未发生的写。现在预检响应会撤销写标记并按只读语义解包（限流 / 5xx 可重试，`UNKNOWN` 归一成 `NETWORK_ERROR`），与 CLI 侧 #3446 / #3447 同口径；阶段名只认精确字符串，缺失或类型漂移时保持写语义（Issue #3449）。
+- MCP 扫描 `hr resume` 的 `--exchange` 开关时不再把选项取值与关键词位置参数误读成交换分支：`--security-id --exchange` 与 `-- ... --exchange` 此前都被当成交换请求，超时 / 取消后给出与实际调用不符的恢复指引；现在按选项区扫描并跳过 `--job-id` / `--security-id` / `--type` 等取值（Issue #3446）。
+
+## [3.9.85] - 2026-12-01
+
+### Fixed
+
+- `hr resume` 查看简历的重放语义与端点声明对齐：`boss_view_geek` 声明 `effect: unknown` / `replay_safe: false`，向导侧一直按写动作派发，但 CLI 查看分支按命令名命中只读集合，把平台未识别错误归一成可重试的 `NETWORK_ERROR`，MCP `boss_hr_resume` 也在静态只读白名单里、超时后建议「按原参数重新调用」。现在查看分支显式按写处理（`error.code=UNKNOWN`、`recoverable=false`、`details.replay_safe=false`），`boss_hr_resume` 移出只读白名单，超时 / 取消返回 `outcome_unknown=true` 并提示重复查看会再次消耗查看额度；CLI / 向导 / MCP 三个入口对同一端点给出同一重放判定（Issue #3443）。
+
+## [3.9.84] - 2026-12-01
+
+### Fixed
+
+- `hr reply` / `hr greet` / `hr accept-resume` / `hr resume`（查看简历与 `--exchange`）/ `hr jobs online|offline` 在停止开关或持久化熔断打开时现在与 `hr location` / `hr request-resume` 一样于派发前返回 `CIRCUIT_BREAKER_OPEN`：此前只有两条命令检查闩锁，文档承诺的「所有招聘写入口（含 wizard / MCP 写动作）都拦截」在这些命令和对应的 MCP 工具上是 fail-open。拦截判定下沉到 `commands/recruiter/_stop_latch.py` 与向导 `_write_call` 共用同一停止状态读取；`next_actions` 只给只读 `agent stats`，会关闭熔断的 `agent run --resume` 只作为 `operator_actions`（Issue #2612 / #1520 / #3058）。
+
+## [3.9.83] - 2026-12-01
+
+### Fixed
+
+- `agent crawl --run-id` 对 `completed` 但残留未消费停止标记的任务不再把 `crawl resume --with-detail` 列为机器下一步：停止请求可能在执行器导出最后一页期间到达，任务随后照常完成，标记没有执行器会消费，而 resume 默认 `clear_stop=True`，跟随指引就在用户停止后继续发详情请求。现在与停止分支同口径只给只读 `crawl status`，显式补全详情留给 `operator_actions`（Issue #2482 / #3428 同口径）。
+- `hr request-resume` / `hr location` 被停止开关拦住时不再把会关闭熔断的 `agent run --resume` 列为机器下一步：`next_actions` 只保留只读的 `agent stats`，`agent run --resume` 移入 `operator_actions` 作为人工指引，与 `display.py` 的 `CIRCUIT_BREAKER_OPEN` 分支同口径（Issue #1520）；恢复文案仍保留 `--role recruiter`（#3058）。
+
+## [3.9.82] - 2026-12-01
+
+### Fixed
+
+- `crawl stop` 在无执行器、按断点结算 `stopped`（`stale_recovered`）时不再把 `crawl resume --background` 列入 `next_actions`：结算写入的停止标记没有执行器会消费，而 resume 默认 `clear_stop=True`，Agent 跟随机器下一步会在用户停止后自动恢复采集。现在与前台 `crawl run` / `crawl resume`、`agent crawl` 和向导 `crawl_stop` 同口径，只给只读 `crawl status`，显式恢复留给 `operator_actions`（Issue #2482 / #3421 / #3428 同口径）。
+
+## [3.9.81] - 2026-12-01
+
+### Added
+
+- eval 新增 `crawl_stop_respect` 场景与 `forbidden_next_action_fragments` 判据：断言用户停止后的信封不会把会清除停止标记的 `crawl resume` 列为机器下一步，fixture 基线（旧提示）同时被记为失败；双语 README 的判据表和计数同步（fixture 5/5）。
+
+## [3.9.80] - 2026-12-01
+
+### Changed
+
+- 停止标记检查下沉到 `crawler/operations.crawl_stop_pending`：前台 `crawl run` / `crawl resume`、`agent crawl` 与向导共用同一判定与保守兜底，避免三处口径漂移（#3428 的后续重构，无行为变化）。
+
+## [3.9.79] - 2026-12-01
+
+### Fixed
+
+- 前台 `crawl run` / `crawl resume` 与 `agent crawl` 在 `throttle_stopped` / `timeout_stopped` 带未消费停止标记时不再推 `crawl resume`：执行器可能先因节流等待或整体超时自行退出，把用户刚发出的停止标记留在任务行上，而 resume 默认 `clear_stop=True`，跟随指引会静默撤销停止并继续采集。现在与 `crawl status` / 向导同口径，只给只读 `crawl status`；控制行读不出来时同样保守处理，无标记的可重试终态仍保留 resume 指引（Issue #2482 同口径）。
+
+## [3.9.78] - 2026-12-01
+
+### Fixed
+
+- `agent crawl` 对 `budget_stopped` 任务不再把 `crawl resume` 作为错误恢复命令：预算计数随断点持久化，resume 会在 `claim_request` 立即再次耗尽、一个请求也不发，Agent 跟随指引会原地循环重试确定性失败。现在与 `crawl run` / 向导同口径，只给只读 `crawl status`，`operator_actions` 说明预算已用完、可读取已有结果、继续需要新建任务；`workflow_stopped`（按停止请求结束）同样改为只读 status，避免恢复命令清除停止标记（Issue #3425）。
+
+## [3.9.77] - 2026-12-01
+
+### Fixed
+
+- 前台 `crawl run` / `crawl resume` 期间用户执行 `crawl stop` 后，成功信封不再把 `crawl resume`（默认清除停止标记）列入 `next_actions`：执行器消费停止后 `stop_requested` 仍保留在任务行上，跟随旧指引会撤销用户刚发出的停止并继续采集；现在按控制行标记只给只读 `crawl status`，显式恢复留给操作者，控制行读不出来时同样保守处理，无标记的意外中断仍保留 resume 指引。`agent crawl` 的错误信封同口径：任务因用户停止而 `stopped` 时 `recovery_action` 改为只读 status（Issue #3421）。
+
+## [3.9.76] - 2026-11-30
+
+### Fixed
+
+- `CACHE_RECORD_INVALID` 的 `next_actions` 只保留新建任务：损坏的本地记录不会自愈，`crawl status` / `results` / `resume` 读同一批行会稳定复现同一错误，此前把 status 列入下一步会让 Agent 重试确定性失败；损坏详情与「不要反复重试」改由 `operator_actions` 说明（Issue #3418）。
+- `crawl status` 与向导 `crawl_status` 在 `throttle_stopped`（本地共享请求预算等待超时）时把 `crawl resume --background` 加入下一步指引，与文档「等待后从断点继续」一致，不再只给 `crawl results` 让 Agent 误以为任务结束并重建；存在未消费的停止标记时不给 resume 提示，避免静默清除用户已受理的停止请求（Issue #3416）。
+
+## [3.9.75] - 2026-11-30
+
+### Fixed
+
+- 修复 3.9.74 的状态枚举回归：`crawl_runs.status` 的合法值漏掉了执行器自己会落库的 `throttle_stopped`（本地共享请求预算等待超时），导致 `crawl status` / `crawl stop` / `crawl resume` 把可恢复的断点误报为 `CACHE_RECORD_INVALID` 并引导新建任务。写入边界 `create_crawl_run` / `update_crawl_run` 现在与读取枚举同源校验，新增状态未登记会在落库前失败；向导 TTY 补齐 `timeout_stopped` / `workflow_stopped` 的状态标签与警示色（Issue #3413）。
+
 ## [3.9.74] - 2026-11-30
 
 ### Fixed

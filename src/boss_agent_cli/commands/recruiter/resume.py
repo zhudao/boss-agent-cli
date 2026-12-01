@@ -8,10 +8,11 @@ from boss_agent_cli.auth.manager import AuthManager, AuthRequired, TokenRefreshF
 from boss_agent_cli.compliance import require_compliance_allowed
 from boss_agent_cli.commands._recruiter_platform import get_recruiter_platform_instance
 from boss_agent_cli.commands._text_guard import reject_unencodable_params
-from boss_agent_cli.services.candidate_actions import was_provably_unsent
+from boss_agent_cli.services.candidate_actions import response_provably_unsent, was_provably_unsent
 from boss_agent_cli.services.resume_parser import parse_resume
 from boss_agent_cli.commands.recruiter._hints import hint_command
 from boss_agent_cli.commands.recruiter._render import render_resume
+from boss_agent_cli.commands.recruiter._stop_latch import blocked_by_recruiter_stop
 from boss_agent_cli.display import (
 	error_contract_for_code,
 	handle_auth_errors,
@@ -38,8 +39,21 @@ def resume_cmd(ctx: click.Context, geek_id: str | None, job_id: str, security_id
 
 	在线简历的 geek_id 使用候选人 encryptGeekId（请求参数 uid），
 	--job-id 使用 encryptJobId（请求参数 encryptJid）。
+
+	``boss agent stop`` 打开的停止开关会在查看简历与交换联系方式之前拦住本命令。
 	"""
 	if not require_compliance_allowed(ctx, "recruiter-resume"):
+		return
+
+	# 联系方式交换是写请求；查看简历的 boss_view_geek 端点声明 effect: unknown、
+	# 不可重放，向导侧同样按写动作拦截。两种模式都先过停止闩锁（Issue #2612）。
+	if blocked_by_recruiter_stop(
+		ctx,
+		"recruiter-resume",
+		action="本次不会查看简历或交换联系方式",
+		operator_note="停止开关打开时不要查看候选人简历或发起联系方式交换",
+		details={"friend_id": friend_id} if friend_id is not None else None,
+	):
 		return
 
 	# view_geek 把这些标识原样拼进 httpx 查询参数：不可编码的字符会在发送
@@ -106,8 +120,20 @@ def resume_cmd(ctx: click.Context, geek_id: str | None, job_id: str, security_id
 				)
 				return
 			if not platform.is_success(result):
+				if isinstance(result, dict) and result.get("__cli_error_stage__") == "precheck":
+					# 聊天页写动作之前的 friend_detail 读取失败：交换请求根本没有
+					# 发出，按只读契约输出，限流 / 5xx 可重试（Issue #3446）。
+					handle_platform_error_output(
+						ctx, "recruiter-resume", platform, result,
+						fallback_message="读取会话失败，未发送联系方式交换请求",
+						read_only_operation=True,
+					)
+					return
 				handle_platform_error_output(
-					ctx, "recruiter-resume", platform, result, fallback_message="联系方式交换请求失败", read_only_operation=False
+					ctx, "recruiter-resume", platform, result,
+					fallback_message="联系方式交换请求失败",
+					read_only_operation=False,
+					write_response=True,
 				)
 				return
 			data = platform.unwrap_data(result)
@@ -117,7 +143,39 @@ def resume_cmd(ctx: click.Context, geek_id: str | None, job_id: str, security_id
 		elif geek_id and geek_id.strip() and security_id and security_id.strip() and job_id.strip():
 			result = platform.view_geek(geek_id, job_id, security_id=security_id)
 			if not platform.is_success(result):
-				handle_platform_error_output(ctx, "recruiter-resume", platform, result, fallback_message="候选人简历获取失败")
+				# boss_view_geek 声明 effect: unknown、replay_safe: false，向导侧同样按写
+				# 动作派发：未识别响应不能归一成可重试的 NETWORK_ERROR，否则 Agent 会重放
+				# 一次可能已消耗查看额度、结果未知的请求（Issue #3443，与 #1605 同口径）。
+				# 内嵌 5xx 同理：请求已送达服务端，结果未知，不能给「重试」指引，且重复
+				# 查看会再消耗一次查看额度（Issue #3446）。客户端已证明未发出时不升级。
+				error_code, _error_message = platform.parse_error(result)
+				if error_code in ("ACTION_UNCONFIRMED", "NETWORK_ERROR") and not response_provably_unsent(result):
+					applications_cmd = hint_command(ctx, "hr applications")
+					recoverable, _registered = error_contract_for_code("ACTION_UNCONFIRMED")
+					handle_error_output(
+						ctx, "recruiter-resume",
+						code="ACTION_UNCONFIRMED",
+						message="简历查看结果未确认；请求可能已生效，请先核对，勿直接重试",
+						recoverable=recoverable,
+						recovery_action=(
+							f"动作可能已生效：先用 {applications_cmd} 核对候选人进度，不要直接重试；"
+							"重复查看会再次消耗查看额度"
+						),
+						details={"geek_id": geek_id, "job_id": job_id, "outcome_unknown": True, "replay_safe": False},
+						hints={
+							"next_actions": [applications_cmd],
+							"operator_actions": [
+								"先在 BOSS 直聘官方页面确认该候选人的简历是否已打开；"
+								"确认前不要重新查看，重复查看会再次消耗查看额度"
+							],
+						},
+					)
+					return
+				handle_platform_error_output(
+					ctx, "recruiter-resume", platform, result,
+					fallback_message="候选人简历获取失败",
+					read_only_operation=False,
+				)
 				return
 			data = result if show_raw else parse_resume(result)
 		else:

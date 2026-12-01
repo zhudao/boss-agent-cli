@@ -8,10 +8,10 @@ from boss_agent_cli.api.client import PlatformRiskError
 from boss_agent_cli.api.recruiter_client import RecruiterAuthError
 from boss_agent_cli.api.request_budget import RequestBudgetExceeded
 from boss_agent_cli.auth.manager import AuthManager, AuthRequired, TokenRefreshFailed
-from boss_agent_cli.automation.storage import AutomationStore
 from boss_agent_cli.compliance import require_compliance_allowed
 from boss_agent_cli.commands._recruiter_platform import get_recruiter_platform_instance
 from boss_agent_cli.commands.recruiter._hints import hint_command
+from boss_agent_cli.commands.recruiter._stop_latch import blocked_by_recruiter_stop
 from boss_agent_cli.display import (
 	error_contract_for_code,
 	handle_auth_errors,
@@ -21,11 +21,6 @@ from boss_agent_cli.display import (
 	render_action_result,
 )
 from boss_agent_cli.services.candidate_actions import was_provably_unsent
-
-
-def _stop_reason(data_dir: Path) -> str | None:
-	"""读取招聘自动化停止开关与熔断快照（Issue #2612）。"""
-	return AutomationStore.stop_reason_for(data_dir)
 
 
 @click.command("request-resume")
@@ -44,20 +39,14 @@ def request_resume_cmd(ctx: click.Context, friend_id: int) -> None:
 	data_dir = Path(ctx.obj["data_dir"])
 	logger = ctx.obj["logger"]
 	base = {"friend_id": friend_id, "requested": False}
-	stop = _stop_reason(data_dir)
-	if stop is not None:
-		recoverable, recovery_action = error_contract_for_code("CIRCUIT_BREAKER_OPEN")
-		resume_cmd = hint_command(ctx, "agent run --resume", role="recruiter")
-		handle_error_output(
-			ctx,
-			"recruiter-request-resume",
-			code="CIRCUIT_BREAKER_OPEN",
-			message=f"停止开关已打开（{stop}），本次不会请求附件简历",
-			recoverable=recoverable,
-			recovery_action=f"核对未确认动作后执行 {resume_cmd} 关闭熔断，再由操作者显式重试；不要自动请求",
-			details=base,
-			hints={"operator_actions": ["停止开关打开时不要请求附件简历"], "next_actions": [resume_cmd]},
-		)
+	if blocked_by_recruiter_stop(
+		ctx,
+		"recruiter-request-resume",
+		action="本次不会请求附件简历",
+		operator_note="停止开关打开时不要请求附件简历",
+		retry_note="不要自动请求",
+		details=base,
+	):
 		return
 
 	auth = AuthManager(data_dir, logger=logger, platform=ctx.obj.get("platform", "zhipin"))
@@ -103,8 +92,21 @@ def request_resume_cmd(ctx: click.Context, friend_id: int) -> None:
 			)
 			return
 		if not platform.is_success(result):
+			if isinstance(result, dict) and result.get("__cli_error_stage__") == "precheck":
+				# friend_detail 前置读取失败：附件简历请求根本没有发出，按只读
+				# 契约输出（Issue #3446）。
+				handle_platform_error_output(
+					ctx, "recruiter-request-resume", platform, result,
+					fallback_message="读取会话失败，未发送附件简历请求",
+					read_only_operation=True,
+				)
+				return
+			# 写端点响应体内嵌 5xx：服务端已收到请求，结果未知，不能给「重试」指引
+			# （Issue #3446）；客户端证明未发出时仍按可重试输出。
 			handle_platform_error_output(
-				ctx, "recruiter-request-resume", platform, result, fallback_message="附件简历请求失败"
+				ctx, "recruiter-request-resume", platform, result,
+				fallback_message="附件简历请求失败",
+				write_response=True,
 			)
 			return
 		data = {

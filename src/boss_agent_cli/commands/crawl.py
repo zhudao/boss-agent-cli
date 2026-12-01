@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
@@ -16,10 +17,16 @@ from boss_agent_cli.api.cdp_risk_lock import unlock_operator_actions, raise_if_l
 from boss_agent_cli.api.egress import EgressContradictionError
 from boss_agent_cli.api.endpoints import CITY_CODES
 from boss_agent_cli.auth.manager import AuthManager, AuthRequired
+from boss_agent_cli.cache.store import CacheBusyError as CacheStoreBusyError
 from boss_agent_cli.cache.store import CacheRecordInvalid, CacheStore
 from boss_agent_cli.compliance import operating_mode, require_compliance_allowed
 from boss_agent_cli.config import DEFAULTS
-from boss_agent_cli.crawler.operations import crawl_results, crawl_status_from_run, import_crawl_shortlist
+from boss_agent_cli.crawler.operations import (
+	crawl_results,
+	crawl_status_from_run,
+	crawl_stop_pending,
+	import_crawl_shortlist,
+)
 from boss_agent_cli.crawler.service import (
 	CrawlBusyError,
 	CrawlService,
@@ -352,21 +359,30 @@ class _LazySeededTransportFactory:
 
 
 def _report_corrupt_run(ctx: click.Context, command: str, run_id: str | None, exc: CacheRecordInvalid) -> None:
-	"""本地 run 记录写坏：断点读不出来，给「重新创建任务」指引而不是 traceback。
+	"""本地 run / 结果行写坏：断点读不出来，给「重新创建任务」指引而不是 traceback。
 
-	``run_id`` 未知（损坏的是结果行而调用方不知道所属任务）时不给 status 指引：
+	损坏的记录不会自愈：``crawl status`` / ``crawl results`` / ``crawl resume``
+	读同一批行会稳定复现同一个 ``CACHE_RECORD_INVALID``。把 status 放进
+	next_actions 等于让 Agent 重试确定性失败（Issue #3418，与 #2567 同口径）；
+	只保留新建任务这一可执行动作，损坏详情交给 operator_actions 说明。
+	``run_id`` 未知（损坏的是结果行而调用方不知道所属任务）时说明里不带任务名：
 	异常里的 ``record_id`` 可能是 job_key，拼进 `crawl status` 只会得到
 	``CRAWL_RUN_NOT_FOUND``（Issue #1773）。
 	"""
+	record = f"任务 {run_id} 的本地记录" if run_id is not None else "本地记录"
 	next_actions = [boss_command_for_ctx(ctx, "crawl start <关键词> --city <城市>", include_data_dir=True)]
-	if run_id is not None:
-		next_actions.append(boss_command_for_ctx(ctx, f"crawl status {positional_hint(run_id)}", include_data_dir=True))
 	handle_error_output(
 		ctx,
 		command,
 		code="CACHE_RECORD_INVALID",
 		message=str(exc),
-		hints={"next_actions": next_actions},
+		hints={
+			"next_actions": next_actions,
+			"operator_actions": [
+				f"{record}已损坏且无法通过重试修复：crawl status / results / resume 都会报告同一错误，不要反复重试。",
+				"已导出的文件不会自动删除；需要继续采集时按 next_actions 新建任务。",
+			],
+		},
 	)
 
 
@@ -450,6 +466,37 @@ def _report_egress_contradiction(
 		),
 		details={"egress": exc.verdict.as_dict()},
 	)
+
+
+def _run_stop_pending(ctx: click.Context, run_id: str) -> bool:
+	"""前台 run / resume 结束时任务行上是否仍有未消费的停止标记。
+
+	用户在采集运行期间执行 ``crawl stop`` 时，执行器消费标记后以 ``stopped``
+	结束，标记本身保留在行上。此时不能把 ``crawl resume``（默认
+	``clear_stop=True``）作为机器执行的下一步：跟随它等于撤销用户刚发出的
+	停止（与向导侧 Issue #1238 / #3303 同口径）。控制行读不出来时按有标记
+	保守处理，宁可不给 resume。
+	"""
+	try:
+		with CacheStore(Path(ctx.obj["data_dir"]) / "cache" / "boss_agent.db") as cache:
+			return crawl_stop_pending(cache, run_id)
+	except (CacheStoreBusyError, sqlite3.Error, OSError):
+		return True
+
+
+def _stop_pending_hints(status_command: str) -> dict[str, list[str]]:
+	"""停止标记未被消费时统一只给只读 status。
+
+	``crawl resume`` 默认 ``clear_stop=True``，把它列为机器执行的下一步等于
+	撤销用户刚发出的停止（Issue #1238 / #2482 / #3421）。执行器可能先因
+	节流等待或整体超时自行退出，把未消费的停止标记留在行上。
+	"""
+	return {
+		"next_actions": [status_command],
+		"operator_actions": [
+			"任务已按停止请求结束，未继续采集；如需继续，显式执行 crawl resume（它会清除停止标记）",
+		],
+	}
 
 
 def _run_service(
@@ -720,24 +767,32 @@ def _run_service(
 		}
 	elif outcome.status == "throttle_stopped":
 		# 本地共享请求预算等待超时：run 自己的预算没有耗尽，也没有发出请求，
-		# 等待后 resume 即可从断点继续（Issue #1556）。
-		hints = {
-			"next_actions": [resume_command],
-			"operator_actions": [
-				"本地请求节流等待超时（共享请求预算正被其他进程使用或平台冷却未结束），"
-				"本次没有发出请求；等待片刻后执行 resume 从断点继续，不需要新建任务。"
-				f"进度可用 {status_command} 查看",
-			],
-		}
+		# 等待后 resume 即可从断点继续（Issue #1556）。执行器可能先因节流超时
+		# 退出、把用户的停止标记留在行上：此时 resume 会先清除标记，不能提示。
+		if _run_stop_pending(ctx, outcome.run_id):
+			hints = _stop_pending_hints(status_command)
+		else:
+			hints = {
+				"next_actions": [resume_command],
+				"operator_actions": [
+					"本地请求节流等待超时（共享请求预算正被其他进程使用或平台冷却未结束），"
+					"本次没有发出请求；等待片刻后执行 resume 从断点继续，不需要新建任务。"
+					f"进度可用 {status_command} 查看",
+				],
+			}
 	elif outcome.status == "workflow_stopped":
-		hints = {
-			"next_actions": [status_command],
-			"operator_actions": [
-				"任务已按停止请求结束，未继续采集；如需继续，显式执行 crawl resume（它会清除停止标记）",
-			],
-		}
+		hints = _stop_pending_hints(status_command)
+	elif outcome.status == "stopped" and _run_stop_pending(ctx, outcome.run_id):
+		# 用户 stop 已被执行器消费，但标记仍在任务行上：与 workflow_stopped
+		# 同口径，只给只读 status，显式恢复留给操作者（Issue #1238）。
+		hints = _stop_pending_hints(status_command)
 	elif outcome.status != "completed":
-		hints = {"next_actions": [resume_command]}
+		# timeout_stopped（及其他可重试终态）若仍有未消费的停止标记，同样不能
+		# 推 resume：resume 默认清除标记，跟随指引就撤销了用户的停止请求。
+		if _run_stop_pending(ctx, outcome.run_id):
+			hints = _stop_pending_hints(status_command)
+		else:
+			hints = {"next_actions": [resume_command]}
 	else:
 		hints = {
 			# 采集跑完后 output_paths 只是落盘文件；Agent 要继续筛选得先按 run_id 读结果，
@@ -1477,6 +1532,12 @@ def status_cmd(ctx: click.Context, run_id: str) -> None:
 		# 排队过久多半是后台进程没活下来：只轮询 status 永远等不到结果。后台恢复
 		# 会先探测执行锁，仍有执行器时只回报 running，不会重复启动（Issue #1045）。
 		next_steps.append(resume_command)
+	if payload["status"] == "throttle_stopped" and not bool(run.get("stop_requested")):
+		# 本地共享请求预算等待超时：run 自身预算没有耗尽，等待后 resume 从断点
+		# 继续（docs/commands.md）。只给 results 会让 Agent 误以为任务已结束并
+		# 新建任务、丢掉可恢复进度。有未消费的停止标记时不能提示 resume——它会
+		# 先清除标记，跟随指引就等于撤销用户已受理的停止请求（Issue #2482 同口径）。
+		next_steps.append(resume_command)
 	if payload["status"] == "risk_stopped":
 		# 风险锁会先于浏览器构造阻断 resume：直接照 checkpoint.resume_command
 		# 重试只会再次撞锁。解锁必须由用户确认官方页面恢复后显式执行。
@@ -1588,16 +1649,20 @@ def stop_cmd(ctx: click.Context, run_id: str) -> None:
 		)
 		return
 	payload: dict[str, Any] = {"run_id": run_id, "status": "stop_requested"}
-	next_steps = [status_command]
+	hints: dict[str, list[str]] = {"next_actions": [status_command]}
 	if settle_reason is not None:
 		payload = {"run_id": run_id, "status": "stopped", "stale_recovered": True}
-		next_steps.append(boss_command_for_ctx(ctx, f"crawl resume --background {positional_hint(run_id)}", include_data_dir=True))
+		# 结算写入的停止标记没有执行器会消费；resume 默认清除标记，把它列为
+		# 机器下一步等于让 Agent 在停止后自动恢复采集。与前台 run / resume 的
+		# 停止分支同口径：只给只读 status，显式恢复留给 operator_actions
+		# （Issue #2482 / #3421 / #3428）。
+		hints = _stop_pending_hints(status_command)
 	handle_output(
 		ctx,
 		"crawl.stop",
 		payload,
-		render=lambda d: render_action_result(d, title="crawl stop", next_steps=next_steps),
-		hints={"next_actions": next_steps},
+		render=lambda d: render_action_result(d, title="crawl stop", next_steps=hints["next_actions"]),
+		hints=hints,
 	)
 
 

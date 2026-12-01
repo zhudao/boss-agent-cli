@@ -11,11 +11,11 @@ from boss_agent_cli.api.client import RISK_ERROR_BY_CODE, PlatformRiskError
 from boss_agent_cli.api.recruiter_client import RecruiterAuthError
 from boss_agent_cli.api.request_budget import RequestBudgetExceeded
 from boss_agent_cli.auth.manager import AuthManager, AuthRequired, TokenRefreshFailed
-from boss_agent_cli.automation.storage import AutomationStore
 from boss_agent_cli.cache.store import CacheStore
 from boss_agent_cli.commands._recruiter_platform import get_recruiter_platform_instance
 from boss_agent_cli.compliance import require_compliance_allowed
 from boss_agent_cli.commands.recruiter._hints import hint_command
+from boss_agent_cli.commands.recruiter._stop_latch import blocked_by_recruiter_stop
 from boss_agent_cli.services.candidate_actions import candidate_action_provably_unsent, was_provably_unsent
 from boss_agent_cli.display import (
 	error_contract_for_code,
@@ -36,11 +36,6 @@ class _TargetError(Exception):
 
 def _cache_path(data_dir: Path) -> Path:
 	return data_dir / "cache" / "boss_agent.db"
-
-
-def _stop_reason(data_dir: Path) -> str | None:
-	"""读取招聘自动化停止开关与熔断快照（Issue #2612）。"""
-	return AutomationStore.stop_reason_for(data_dir)
 
 
 def _location_status(data_dir: Path, friend_id: int) -> str | None:
@@ -161,6 +156,11 @@ def _has_explicit_failure_code(response: Any) -> bool:
 	`code` 为 `null` / 布尔 / 空白串时，`parse_error()` 会兜成 `UNKNOWN`，但
 	这不能证明请求没有发出；此时必须保留预约（Issue #3279）。数字与数字串
 	（含 `code=1`）按既有契约视为明确业务失败，可以继续释放预约。
+
+	HTTP 5xx（`code` / `status` / `status_code` 任一）不是业务失败：服务端已收到
+	请求但没能处理完，无法证明卡片没有发出。此前 `{"code": 500}` 被当成明确
+	失败：释放预约 + 「重试」，跟随就会重发一次可能已生效的地点卡
+	（Issue #3450，与 #3446 的写响应升级、#3279 的保留 pending 同口径）。
 	"""
 	if not isinstance(response, dict):
 		return False
@@ -168,9 +168,13 @@ def _has_explicit_failure_code(response: Any) -> bool:
 	if raw is None or isinstance(raw, bool):
 		return False
 	if isinstance(raw, int):
-		return raw != 0
+		return raw != 0 and not 500 <= raw < 600
 	if isinstance(raw, str):
-		return bool(raw.strip())
+		# 数字串形态的 5xx（"500" / "502"）同样是服务端错误，不按业务失败处理。
+		text = raw.strip()
+		if not text:
+			return False
+		return not (text.isdecimal() and 500 <= int(text) < 600)
 	return False
 
 
@@ -265,17 +269,14 @@ def location_cmd(ctx: click.Context, friend_id: int, yes: bool, dry_run: bool) -
 		return
 	data_dir = Path(ctx.obj["data_dir"])
 	base: dict[str, Any] = {"friend_id": friend_id, "sent": False}
-	stop = _stop_reason(data_dir)
-	if stop is not None:
-		resume_cmd = hint_command(ctx, "agent run --resume", role="recruiter")
-		_fail(
-			ctx,
-			code="CIRCUIT_BREAKER_OPEN",
-			message=f"停止开关已打开（{stop}），本次不会发送工作地点",
-			details=base,
-			recovery_action=f"核对未确认动作后执行 {resume_cmd} 关闭熔断，再由操作者显式重试；不要自动发送",
-			hints={"operator_actions": ["停止开关打开时不要发送工作地点"], "next_actions": [resume_cmd]},
-		)
+	if blocked_by_recruiter_stop(
+		ctx,
+		"recruiter-location",
+		action="本次不会发送工作地点",
+		operator_note="停止开关打开时不要发送工作地点",
+		retry_note="不要自动发送",
+		details=base,
+	):
 		return
 	previous = _location_status(data_dir, friend_id)
 	if previous is not None:
@@ -329,12 +330,16 @@ def location_cmd(ctx: click.Context, friend_id: int, yes: bool, dry_run: bool) -
 		if not platform.is_success(detail):
 			if not _release(ctx, cache, friend_id, cause_code=platform.parse_error(detail)[0]):
 				return
+			# friend_detail 是发送前唯一的只读预检，且预约已释放：地点卡请求没有
+			# 发出。必须按只读契约输出，否则未识别响应 / 5xx 会被写语义改写成
+			# 「结果未知」，让 Agent 去核对一个从未发生的发送（Issue #3446）。
 			handle_platform_error_output(
 				ctx,
 				"recruiter-location",
 				platform,
 				detail,
 				fallback_message="读取会话失败，未发送工作地点",
+				read_only_operation=True,
 			)
 			return
 		try:

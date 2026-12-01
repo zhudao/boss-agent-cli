@@ -8,6 +8,7 @@ from boss_agent_cli.auth.manager import AuthManager, AuthRequired, TokenRefreshF
 from boss_agent_cli.compliance import require_compliance_allowed
 from boss_agent_cli.commands._recruiter_platform import get_recruiter_platform_instance
 from boss_agent_cli.commands.recruiter._hints import hint_command
+from boss_agent_cli.commands.recruiter._stop_latch import blocked_by_recruiter_stop
 from boss_agent_cli.display import (
 	error_contract_for_code,
 	handle_auth_errors,
@@ -25,8 +26,22 @@ from boss_agent_cli.services.candidate_actions import was_provably_unsent
 @click.pass_context
 @handle_auth_errors("recruiter-reply")
 def reply_cmd(ctx: click.Context, friend_id: int, message: str) -> None:
-	"""回复候选人消息（friend_id 可从 chat/applications 获取）"""
+	"""回复候选人消息（friend_id 可从 chat/applications 获取）
+
+	``boss agent stop`` 打开的停止开关会在发送之前拦住本命令。
+	"""
 	if not require_compliance_allowed(ctx, "recruiter-reply"):
+		return
+
+	# 停止开关是招聘写入口的硬闸门：向导 recruiter_reply（_write_call）已在
+	# 派发前拦截，顶层命令与 MCP 走的是同一份停止状态，不能例外（Issue #2612）。
+	if blocked_by_recruiter_stop(
+		ctx,
+		"recruiter-reply",
+		action="本次不会发送回复消息",
+		operator_note="停止开关打开时不要回复候选人",
+		details={"friend_id": friend_id, "sent": False},
+	):
 		return
 
 	# 空消息会作为一条空白回复真正发到候选人会话里，既不可撤回也没有信息量；
@@ -77,7 +92,22 @@ def reply_cmd(ctx: click.Context, friend_id: int, message: str) -> None:
 			)
 			return
 		if not platform.is_success(result):
-			handle_platform_error_output(ctx, "recruiter-reply", platform, result, fallback_message="消息发送失败")
+			if isinstance(result, dict) and result.get("__cli_error_stage__") == "precheck":
+				# 聊天页写动作之前的 friend_detail 读取失败：回复根本没有发出，按只读
+				# 契约输出，限流 / 5xx 可重试（Issue #3446）。
+				handle_platform_error_output(
+					ctx, "recruiter-reply", platform, result,
+					fallback_message="读取会话失败，未发送回复",
+					read_only_operation=True,
+				)
+				return
+			# 写端点响应体内嵌 5xx：服务端已收到请求，结果未知，不能给「重试」指引
+			# （Issue #3446）；客户端证明未发出时仍按可重试输出。
+			handle_platform_error_output(
+				ctx, "recruiter-reply", platform, result,
+				fallback_message="消息发送失败",
+				write_response=True,
+			)
 			return
 		data = {
 			"friend_id": friend_id,
