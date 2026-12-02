@@ -4,9 +4,18 @@
 
 ## [Unreleased]
 
+## [3.9.88] - 2026-12-02
+
+### Fixed
+
+- `batch-greet` 结果未知时不再用可重试的错误码收尾：平台在 HTTP 200 信封里回传内嵌 5xx（`{"code": 500}` / `{"status": 502}`）时，`parse_error` 只把它归成 `NETWORK_ERROR`（登记表 `recoverable=true` + 「重试」），批量循环记入 `unconfirmed` 后收尾分支却把该码原样放在顶层、同时写死 `recoverable=false` —— code 说可重试、信封说不可恢复，Agent 按错误码查登记表就会重放一次结果未知的批次。现在顶层统一归一为 `ACTION_UNCONFIRMED`（与单次 `greet` 的 #2316 及 #3446 / #3458 / #3460 同口径），原始平台码保留在 `details.stopped_reason` 与 `details.unconfirmed.error` 供诊断；带严格 `request_sent=False` 证据的响应本就按可重试路径处理，不受影响（Issue #3463）。
+
+## [3.9.87] - 2026-12-01
+
 ### Fixed
 
 - `hr accept-resume` 写端点响应体内嵌 5xx 不再输出自相矛盾的信封：平台在 HTTP 200 信封里回传 `{"code": 500}` / `{"status": 502}` 时，命令层把 `parse_error` 的 `NETWORK_ERROR` 原样保留，却写死 `recoverable=false` + 「不要自动重试」，`details` 也缺 `replay_safe` / `outcome_unknown` —— code 说可重试、信封说不可恢复，Agent 按错误码跟随就会重放一次可能已生效的同意操作。这是 #3446 写命令家族里唯一漏掉的入口（它不走 `handle_platform_error_output`，而是手工拼装信封）。现在未识别响应与内嵌 5xx 统一映射为 `RESUME_ACCEPT_RESULT_UNKNOWN`（登记表声明 `replay_safe=false` / `outcome_unknown=true`，由 `envelope_error` 补齐）；客户端留下严格 `request_sent=False` 证据（浏览器写出前中断）时仍按可重试的 `NETWORK_ERROR` 输出（Issue #3458，与 #3446 / #3450 同口径）。
+- `hr greet` 发送响应的重放语义与写操作对齐：平台在 HTTP 200 信封里回传内嵌 5xx（`{"code": 500}` / `{"status": 502}`）或未识别响应时，此前信封写死 `recoverable=false` +「不要自动重发」却仍用可重试的 `NETWORK_ERROR` 错误码，且缺 `details.replay_safe=false`，Agent 按错误码重试就是重放一次可能已建立的首次招呼；反向地，浏览器写出前中断留下的严格 `request_sent=False` 证据虽然释放了本地预约，信封仍报不可恢复并丢掉 `request_sent`。现在内嵌 5xx / 未识别响应一律返回专用的 `GREET_RESULT_UNKNOWN`（`details.outcome_unknown=true`、`details.replay_safe=false`），`request_sent=False` 时改走只读错误出口报可重试的 `NETWORK_ERROR` 并保留未发出证据（Issue #3460，与 #3446 / #3458 同口径）。
 
 ## [3.9.86] - 2026-12-01
 
