@@ -46,7 +46,7 @@ TTY 下只把 `operator_actions` 渲染到 stderr；`next_actions` 是纯 Agent 
 
 **信封与退出码**：每条命令在 stdout 只输出一个七键 JSON 信封；默认 `exit 0` ⇔ `ok=true`、`exit 1` ⇔ `ok=false`。可选全局 `--exit-codes sysexits` 按错误类别返回语义化退出码（77 认证；75 限流/预算/超时/workflow 占用；78 参数/配置；69 风控/平台不支持；70 内部错误；其余 1），供脚本按失败类型分支；信封内容不变。全局选项（`--json`、`--data-dir`、`--platform`、`--cdp-url` 等）必须写在子命令之前，例如 `boss --json search 关键词`；写在子命令后面会返回 `INVALID_PARAM`，并说明该选项是全局的。
 
-信封的 `command` 字段是稳定的命令标识，Agent 应按完整字符串匹配，不要按 CLI 拼写推断。目前同时存在三种历史风格：一级命令名（`config`、`resume`）、点号层级（`crawl.status`、`ai.local.status`）与连字符扁平（`favorites-list`、`recruiter-jobs-list`）；新增取值必须先登记词汇表（`tests/test_cli_invariants.py` 守卫），统一命名属于破坏性契约变更，见 Issue #809。
+信封的 `command` 字段是稳定的命令标识，Agent 应按完整字符串匹配，不要按 CLI 拼写推断。目前同时存在三种历史风格：一级命令名（`config`、`resume`）、点号层级（`crawl.status`、`ai.local.status`）与连字符扁平（`favorites-list`、`recruiter-jobs-list`）；新增取值必须先登记词汇表（`tests/test_cli_invariants.py` 守卫），统一命名属于破坏性契约变更，见 Issue #809；major 迁移的候选词汇表与映射表结构见 [信封 command 迁移设计](maintainer/envelope-command-migration.md)。
 
 ## 基础操作
 
@@ -82,6 +82,12 @@ BOSS 的 code `31`（IP/环境限制）/ `32`（账号限制）/ `35` / `36`、�
 ### 风控失败时保留窗口
 
 命中平台风控 / 安全页时，CLI 自建的扫码浏览器默认立即关闭。`boss login --keep-open-on-risk <秒>`（0–600，默认 0）可在关闭前保留窗口供本人查看平台提示：只保留窗口，不继续导航、不重试、也不解锁；仅交互终端生效，非交互环境不会等待。CDP 复用你已有的浏览器窗口，不受该参数影响。
+
+### 从常用 Chrome 导入登录态
+
+先在自己的 Chrome 中启用远程调试，并保留一个已登录的 BOSS 官网标签页。用 `boss login --existing-chrome --chrome-cdp-url "<本机 WebSocket 地址>"` 指定连接地址，再在终端亲自确认。Chrome 如显示调试连接确认框，由用户在浏览器中确认。
+
+此入口仅用于交互 CLI。`--json` 或非 TTY 调用在连接前返回 `INVALID_PARAM`。命中平台风控时停止，保留原有 Chrome 窗口和标签页。`--keep-open-on-risk` 仅用于 CLI 自建的扫码窗口。参见 [Chrome 导入步骤](getting-started.md#复用常用-chrome-的登录态)。
 
 ### 从浏览器 cURL 导入登录态
 

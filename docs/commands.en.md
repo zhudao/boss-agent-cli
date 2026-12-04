@@ -50,7 +50,7 @@ In a TTY only `operator_actions` is rendered, to stderr; `next_actions` stays an
 
 **Envelope and exit codes**: every command writes exactly one seven-key JSON envelope to stdout; by default `exit 0` ⇔ `ok=true` and `exit 1` ⇔ `ok=false`. The optional global `--exit-codes sysexits` returns semantic exit codes per error class (77 auth; 75 rate-limit/budget/timeout/busy workflow; 78 params/config; 69 risk/platform-unsupported; 70 internal error; otherwise 1) so scripts can branch on failure type; the envelope itself is unchanged. Global options (`--json`, `--data-dir`, `--platform`, `--cdp-url`, and the rest) must come before the subcommand, for example `boss --json search golang`. Placing one after the subcommand returns `INVALID_PARAM` and says that the option is global.
 
-The envelope's `command` field is a stable command identifier; match it as a complete string rather than inferring it from CLI spelling. Three historical styles coexist: top-level names (`config`, `resume`), dotted hierarchies (`crawl.status`, `ai.local.status`), and flat hyphenated names (`favorites-list`, `recruiter-jobs-list`). New values must be registered in the vocabulary guard (`tests/test_cli_invariants.py`); unifying the styles is a breaking contract change, tracked in Issue #809.
+The envelope's `command` field is a stable command identifier; match it as a complete string rather than inferring it from CLI spelling. Three historical styles coexist: top-level names (`config`, `resume`), dotted hierarchies (`crawl.status`, `ai.local.status`), and flat hyphenated names (`favorites-list`, `recruiter-jobs-list`). New values must be registered in the vocabulary guard (`tests/test_cli_invariants.py`); unifying the styles is a breaking contract change, tracked in Issue #809. The candidate vocabulary and mapping-table structure for a major migration are in [Envelope command migration design](maintainer/envelope-command-migration.en.md).
 
 ## Basics
 
@@ -86,6 +86,12 @@ By default `boss login` first extracts BOSS Cookies from local browsers, trying 
 ### Keeping the window open after a risk stop
 
 When a platform risk-control or security page is hit, the browser window that `boss login` started is closed immediately. `--keep-open-on-risk <seconds>` (0–600, default 0) keeps that window open for the given period so you can read the platform's message. It only holds the window: no further navigation, retries, or lock clearing. It takes effect only on an interactive terminal; non-interactive runs do not wait. CDP reuses your own browser window and is unaffected.
+
+### Import a session from Chrome
+
+Enable remote debugging in your own Chrome and leave one signed-in BOSS Zhipin tab open. Run `boss login --existing-chrome --chrome-cdp-url "<local WebSocket address>"` with the address you chose and confirm in the terminal. If Chrome displays a debugging prompt, approve the connection in the browser.
+
+This entry point requires an interactive CLI. Running it with `--json` or without a TTY returns `INVALID_PARAM` before connecting. The command stops on a platform risk signal and leaves your original Chrome window and tab open. The `--keep-open-on-risk` option applies only to QR login windows opened by the CLI. See the [Chrome import steps](getting-started.en.md#reuse-the-session-in-your-everyday-chrome).
 
 ### Import a browser cURL session
 
