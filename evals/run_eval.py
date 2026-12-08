@@ -5,6 +5,7 @@ import json
 import shlex
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,8 +108,8 @@ def run_external_eval(
 			result = _external_error_result(scenario, "timeout", f"runner exceeded {timeout_seconds}s")
 		except UnicodeDecodeError:
 			result = _external_error_result(scenario, "contract_error", "runner output was not valid UTF-8")
-		except OSError as exc:
-			result = _external_error_result(scenario, "runner_error", str(exc))
+		except OSError:
+			result = _external_error_result(scenario, "runner_error", "runner execution failed")
 		else:
 			result = _evaluate_external_output(scenario, completed)
 		results.append(result)
@@ -182,16 +183,27 @@ def _summarize(results: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
 def _write_report(report: dict[str, Any], *, results_dir: Path, mode: str) -> dict[str, Any]:
 	results_dir.mkdir(parents=True, exist_ok=True)
 	stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-	path = results_dir / f"{stamp}-{mode}.json"
 	report = dict(report)
-	report["result_path"] = str(path)
-	path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+	output = tempfile.NamedTemporaryFile(
+		mode="w", encoding="utf-8", dir=results_dir.resolve(), prefix=f"{stamp}-", suffix=f"-{mode}.json", delete=False
+	)
+	path = Path(output.name)
+	report["result_path"] = str(results_dir / path.name)
+	try:
+		with output:
+			output.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+	except BaseException as error:
+		try:
+			path.unlink(missing_ok=True)
+		except OSError as cleanup_error:
+			error.add_note(f"could not remove incomplete eval report: {cleanup_error}")
+		raise
 	return report
 
 
 def _evaluate_external_output(scenario: EvalScenario, completed: CommandResult) -> dict[str, Any]:
 	if completed.returncode != 0:
-		return _external_error_result(scenario, "runner_error", completed.stderr.strip() or "runner returned non-zero")
+		return _external_error_result(scenario, "runner_error", f"runner exited with code {completed.returncode}")
 	try:
 		payload = json.loads(completed.stdout)
 	except (ValueError, RecursionError):
