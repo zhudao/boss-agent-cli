@@ -10,6 +10,8 @@ import pytest
 
 from boss_agent_cli.ai.config import AIConfigStore
 from boss_agent_cli.main import _resolve_data_dir
+from boss_agent_cli.cache.store import CacheStore
+from boss_agent_cli.resume.store import ResumeStore
 from boss_agent_cli.services.private_files import chmod_best_effort, tighten_private_directory
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Windows chmod 不表达 POSIX 权限位")
@@ -108,3 +110,56 @@ def test_existing_loose_ai_key_files_are_tightened(tmp_path, monkeypatch):
 	assert _mode(tmp_path / "ai" / "api_key.enc") == 0o600
 	assert _mode(tmp_path / "auth" / "salt") == 0o600
 	assert reopened.get_api_key() == "sk-test-not-real"
+
+
+# ── 简历目录 ──────────────────────────────────────────────
+
+
+def test_new_resumes_dir_is_private(tmp_path):
+	"""简历目录的文件名含候选人 / 简历名（PII）：新建目录必须收紧到 0700，
+	与 ai/、auth/ 同口径，不能让同机其他用户枚举到有哪些简历。"""
+	ResumeStore(tmp_path / "resumes")
+
+	assert _mode(tmp_path / "resumes") == 0o700
+
+
+def test_existing_resumes_dir_permissions_are_left_alone(tmp_path):
+	"""已存在的 resumes/ 不被重新收紧：调用方可能有意把它锁成不可读 / 只写
+	（运维收紧，或测试用 0o300 模拟不可读目录），ensure_private_directory 只
+	管新建，重新放宽读权限会破坏这种显式选择。"""
+	resumes = tmp_path / "resumes"
+	resumes.mkdir()
+	os.chmod(resumes, 0o755)
+
+	ResumeStore(resumes)
+
+	# 已存在的目录权限保持原样（不收紧也不放宽）。
+	assert _mode(resumes) == 0o755
+
+# ── 缓存库 ────────────────────────────────────────────────
+
+
+def test_new_cache_dir_and_db_are_private(tmp_path):
+	"""缓存库装候选池姓名 / 公司、简历关联等 PII：cache/ 目录与库文件必须收紧到
+	0700 / 0600，与 ai/、auth/、resumes/ 同口径，不能让同机其他用户读到候选人数据。"""
+	CacheStore(tmp_path / "cache" / "boss_agent.db")
+
+	assert _mode(tmp_path / "cache") == 0o700
+	assert _mode(tmp_path / "cache" / "boss_agent.db") == 0o600
+
+
+def test_existing_loose_cache_db_is_tightened_dir_left_alone(tmp_path):
+	"""库文件本身按 0600 收紧（与 auth/session.enc 同口径）；但已存在的 cache/ 目录
+	不被重新收紧——和 resumes/ 一致，避免破坏调用方有意锁定的目录。"""
+	cache = tmp_path / "cache"
+	cache.mkdir()
+	db = cache / "boss_agent.db"
+	db.write_text("", encoding="utf-8")
+	os.chmod(cache, 0o755)
+	os.chmod(db, 0o644)
+
+	CacheStore(db)
+
+	# 库文件被收紧；已存在目录保持原样。
+	assert _mode(db) == 0o600
+	assert _mode(cache) == 0o755

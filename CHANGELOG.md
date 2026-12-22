@@ -4,6 +4,102 @@
 
 ## [Unreleased]
 
+## [4.2.7] - 2026-12-21
+
+[4.2.7 发行说明 / Release notes](docs/releases/4.2.7.md)
+
+### Security
+
+- 新建的 `resumes/` 目录现在收紧到 `0700`，与 `ai/`、`auth/` 同口径：简历目录的文件名经清洗后仍含候选人 / 简历名，此前用裸 `mkdir` 在宽松 umask 下会落成 `0755`，让同机其他用户能 `listdir` 枚举到有哪些简历（文件内容固然是 `0600`，但文件名本身就是信息）。只收紧本次新建的目录，不重新改动调用方已存在或有意锁定的目录（如运维手动收紧或测试用 `0o300` 模拟的不可读目录）。默认数据目录本就是 `0700`，主要影响 `--data-dir` 指向非私有位置的场景。
+
+## [4.2.6] - 2026-12-21
+
+[4.2.6 发行说明 / Release notes](docs/releases/4.2.6.md)
+
+### Fixed
+
+- 向导的写动作现在认响应级「写请求确定未发出」证据（浏览器通道派发前中断时平台层挂的严格 `request_sent=false`）：此前一次从未发出的写会被「写 + 结果未知」规则升级成 `ACTION_UNCONFIRMED` / `replay_safe=false`，`--resume` 拒绝重放一次从未发生的写。现在与 precheck 同口径撤销预落的写标记、按可重试语义解包，对齐 CLI 侧 greet / apply / 5xx 写重放的判定。证据只认严格布尔 `false`，类型漂移（`0` / `"false"` / 缺失）仍 fail-closed 按写语义处理。
+- `--data-dir` 含内嵌 NUL 字节（`\x00`）时 `Path.mkdir` 抛 `ValueError`，此前穿出所有启动期兜底：stdout 空、stderr 裸 traceback，连修复入口 `config reset` 也走同一路径而失效。现在归一成 `INVALID_PARAM` 参数错误信封，与仓库既有空字节口径（输出路径 / 私有文件）一致。
+
+## [4.2.5] - 2026-12-21
+
+[4.2.5 发行说明 / Release notes](docs/releases/4.2.5.md)
+
+### Security
+
+- 交互向导的职位详情卡、采集职位简介与兜底「参数」行现在先脱敏再渲染：平台返回的 title / company / address / description 与搜索词里嵌入的 `token=` / `password=` / `wt2=` 等凭据形态不再明文出现在终端、截图与日志里，与既有的结果 / 摘要 / 文件字段及错误面板同口径（Issue #3531 / #2765 同族）。
+- `ai config --provider` 误填裸密钥（无前缀，如 OpenRouter 旧格式、JWT、Azure key）时，未知 provider 一律整体遮蔽为 `***`，不再原文回显进错误消息；合法 provider 是固定短小写枚举，错误消息仍列出全部可选项（Issue #3391 同族）。
+- `ai config --base-url` 对无 `http(s)://` 前缀的非法地址整体遮蔽回显：该分支的值可能是误粘的裸密钥，无法可靠区分拼写错误与凭据；带 scheme 的路径统一过密钥片段遮蔽兜底（Issue #2360 同族）。
+- `chat-summary` 的后继命令提示现在对平台返回的字符串 uid 做 shell 引用：照抄 `next_actions` 重放时，含 `$(...)` / 反引号 / `;` 的 uid 不再在 shell 里执行注入命令，与 `chatmsg` 同口径（Issue #1783）。
+
+### Fixed
+
+- watch 落库对平台字段漂移成超过 4300 位整数的情况先归一成 `null` 再序列化：此前 `json.dumps` 会抛 `ValueError` 整批丢弃 watch 结果；payload 列只写不读（审计留痕），归一口径与输出层一致（Issue #2550 同族）。
+- 求职者侧 `parse_error` 现在把数字字符串码（如 `"9"` / `"500"` / `"429"` / `"401"`）归一成整数后再分类，不再整体退化成 `UNKNOWN`，与招聘者侧同口径（Issue #1430 同族）。
+
+### Changed
+
+- `me --deliver-page` 补可信页码上限（`MAX_TRUSTED_PAGE`）与回调钳制，与 history / recommend / chatmsg / search 等全部分页参数同口径，避免超长页码进入请求序列化（Issue #2550）。
+
+## [4.2.4] - 2026-12-21
+
+[4.2.4 发行说明 / Release notes](docs/releases/4.2.4.md)
+
+### Fixed
+
+- `crawl shortlist` 批量导入收进单个 SQLite 事务：导入中途遭遇本地 IO 故障时整体回滚，不再留下「一半已入库」的部分提交；失败后重试会如实报告完整导入，而不是把上次部分成功误报成「早已存在」。与收藏批量导入（`add_shortlist_batch`）的原子契约对齐。
+- `crawl configure` 写入前校验 `config.json`：JSON 损坏、顶层或 `crawl` 段不是对象时拒绝写入并给出 `INVALID_PARAM` 修复指引，不再静默丢弃原配置段后用默认值整文件覆盖。与 AI 配置写入前校验（Issue #1706）同口径。
+
+### Added
+
+- 快速上手文档（中英）补充 Windows / pipx 安装路径与中文控制台 `PYTHONUTF8` 提示；发布清单新增 release notes 写作契约（发版日一次成稿、开发期只进 `[Unreleased]`）。
+
+## [4.2.3] - 2026-12-21
+
+[4.2.3 发行说明 / Release notes](docs/releases/4.2.3.md)
+
+### Documentation
+
+- 修正 awesome 列表投稿指南（`docs/marketing/awesome-submissions.md`）中的陈旧事实：当前版本更新为 4.2.3 并改为「以 PyPI / README release badge 为准」的口径；覆盖率一项据实改写（CI 当前不上传覆盖率、README 首页不展示覆盖率 badge）；demo 资产名修正为实际的 `demo/demo-zh.gif`、`demo/demo-en.gif`；awesome-claude-code 渠道约束的引用改指真实出处（`ROADMAP.md` 与本文件投稿记录表）。仅文档修正，CLI / MCP 行为与信封不变。
+
+## [4.2.2] - 2026-12-21
+
+[4.2.2 发行说明 / Release notes](docs/releases/4.2.2.md)
+
+### Security
+
+- 写请求已派发后命中 HTTP 429 或业务码 9 时，招聘者 `hr collect` / `hr accept-resume` 与求职者 `boss greet` / `boss apply` / `boss exchange` / `boss mark` 现在返回 `ACTION_UNCONFIRMED` 并标记 `outcome_unknown=true` 与 `replay_safe=false`，避免 Agent 按可重试错误码重放已发出的写操作；经预约门禁的求职者写命令在结果未知时保留本地预约。平台原始码 9 与共享请求冷却保留；读取与写前只读预检命中限流仍返回可重试的 `RATE_LIMITED`，行为不变。
+
+## [4.2.1] - 2026-12-21
+
+[4.2.1 发行说明 / Release notes](docs/releases/4.2.1.md)
+
+### Security
+
+- 招聘者聊天页的写动作（发送消息、索取联系方式、交换简历）在写脚本已派发后遇到 HTTP 429 或业务码 9 时，改为返回 `ACTION_UNCONFIRMED` 并标记 `outcome_unknown=true` 与 `replay_safe=false`；向导自动重试与 `--resume` 不再重放该步骤，避免把同一条消息或同一次交换请求派发两次。平台原始码 9、共享请求冷却与 `confirmation_stop=RATE_LIMITED` 保留；读取与写前 `friend_detail` 预检命中限流仍返回可重试的 `RATE_LIMITED`。
+
+## [4.2.0] - 2026-12-19
+
+[4.2.0 发行说明 / Release notes](docs/releases/4.2.0.md)
+
+### Security
+
+- `login --curl-file` 现在只保留 BOSS 登录与接口所需的 `wt2` / `__zp_stoken__` / `bst` / `wbg` / `zp_at` Cookie，解析阶段丢弃其他 Cookie，避免把任意 Cookie 名重新种到 `.zhipin.com`；同名保留 Cookie 冲突仍按原错误拒绝。
+- MCP HTTP/SSE 的 `--allow-host` / `--allow-origin` 现在按严格的 `HOST[:PORT]` / `http(s)://HOST[:PORT]` 解析；请求在进入 SDK 的前缀式 `:*` 匹配前先校验并规范化 Host / Origin，拒绝 userinfo、畸形端口、路径、查询、片段与后缀混淆。合法 IPv4、IPv6、默认端口和回环行为保留。
+
+### Changed
+
+- CLI 将 `hints.next_actions` 中含参数占位符的 `boss` 命令替换为对应的 `--help` 命令，保留数据目录等全局选项并去重。根帮助补充 `boss --json` 与 `boss-mcp` 入口。
+- 稳定版在 PyPI 与 GHCR 发布成功后才创建 GitHub Release。稳定版与预发布版均先上传 wheel 和 sdist，再公开草稿。预发布版跳过 PyPI 与 MCP Registry，不更新 GHCR `latest`。Release 正文来自 `docs/releases/<version>.md`，后附自动生成的 PR 列表。
+- MCP Registry 发布前按固定 SHA-256 校验 `mcp-publisher` 下载包，并从当前仓库名生成镜像地址。
+- PyPI 项目页新增 `Changelog` 与 `Releases` 链接；发布说明中的仓库内链接改为按 tag pin 的绝对链接。
+
+### Fixed
+
+- `hr collect` 在写请求返回后，响应分类或错误解析抛出未知异常时不再落成可重试的 `NETWORK_ERROR`，统一返回 `ACTION_UNCONFIRMED` 并保留核对官方收藏星标的恢复指引。
+- 招聘者聊天页动作期间命中 HTTP 429 或 `/wapi/` 响应业务码 9 时，统一写入共享请求冷却并停止动作后历史回读；限流不再进入账号/环境风控锁存，动作结果保守保留 `confirmation_stop=RATE_LIMITED`。
+- 发版重跑会替换同名的工作流中间产物。PyPI 发布改用 `uv publish --check-url https://pypi.org/simple`，上传前按 simple 索引的哈希跳过内容相同的文件，并在上传报错后复查。
+
 ## [4.1.0] - 2026-12-19
 
 [4.1.0 发行说明 / Release notes](docs/releases/4.1.0.md)

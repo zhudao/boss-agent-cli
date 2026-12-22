@@ -12,7 +12,12 @@ from types import TracebackType
 from typing import Any, Literal, NoReturn, TypeVar, cast, overload
 
 from boss_agent_cli.services.job_identity import deduplicate_job_result
+from boss_agent_cli.output import json_safe_value
 from boss_agent_cli.services.text_files import is_utf8_encodable, sanitize_surrogates
+from boss_agent_cli.services.private_files import (
+	ensure_private_directory,
+	tighten_private_file,
+)
 
 _SEARCH_TTL = 86400  # 24 hours
 _MAX_SEARCH_CACHE = 100
@@ -679,6 +684,9 @@ class _GuardedConnection(sqlite3.Connection):
 
 	def commit(self) -> None:
 		try:
+			if getattr(self, "_transaction_depths", None):
+				# 处于批量事务上下文：提交由最外层统一执行（见 transaction()）。
+				return
 			super().commit()
 		except sqlite3.DatabaseError as exc:
 			self._raise_translated(exc)
@@ -706,7 +714,12 @@ class CacheStore:
 	def __init__(self, db_path: Path, *, search_ttl_seconds: int = _SEARCH_TTL) -> None:
 		self._db_path = db_path
 		self._search_ttl = search_ttl_seconds
-		db_path.parent.mkdir(parents=True, exist_ok=True)
+		# 缓存库装候选池姓名 / 公司、简历关联、搜索响应与 claim 记录，属敏感数据：
+		# cache/ 目录与库文件按 ai/、auth/、resumes/ 同口径收紧到 0700 / 0600。裸
+		# mkdir 在宽松 umask 下会落成 0755，库文件 0644，当 --data-dir 落在世界可
+		# 遍历目录时同机其他用户能 listdir 读到候选人 PII。只收紧本次新建的目录，
+		# 不动调用方已存在或有意锁定的目录。
+		ensure_private_directory(db_path.parent)
 		# 符号链接 / 特殊文件不能作为缓存库：连接会在链接目标处创建或改写数据库
 		# （Issue #1739，与 clean 的 #1712 同口径）。
 		problem = database_path_problem(db_path)
@@ -719,7 +732,11 @@ class CacheStore:
 				factory=_GuardedConnection,
 			)
 			self._conn.execute("PRAGMA journal_mode=WAL")
+			self._transaction_depths: list[object] = []
 			self._init_tables()
+			# sqlite 建库与 WAL 用的是进程 umask，不走上面的目录权限：连接后把库
+			# 文件与 -wal / -shm 一并收紧到 0600（best-effort，符号链接 / 缺失跳过）。
+			self._tighten_database_files()
 		except sqlite3.OperationalError as exc:
 			# 库文件头正常时多为并发锁或磁盘压力：锁冲突等锁释放后重试即可，单独
 			# 报 CACHE_BUSY；其余仍按原错误上抛（重试可能有效）。
@@ -734,6 +751,18 @@ class CacheStore:
 			raise CacheDatabaseInvalid(db_path, str(exc)) from exc
 		except sqlite3.DatabaseError as exc:
 			raise CacheDatabaseInvalid(db_path, str(exc)) from exc
+
+	def _tighten_database_files(self) -> None:
+		"""把缓存库及其 WAL / 共享内存文件尽力收紧到 0600。
+
+		sqlite 建库与 ``-wal`` / ``-shm`` 用的是进程 umask，不继承上面 cache/ 目录
+		的 0700：目录收紧已挡住同机其他用户进入，这里再对库文件本身收一道，和
+		``auth/session.enc``、``ai/api_key.enc`` 同口径（best-effort，符号链接 /
+		缺失 / 特殊文件一律跳过）。WAL 文件可能尚未落盘，缺失时静默跳过。
+		"""
+		tighten_private_file(self._db_path)
+		for suffix in ("-wal", "-shm"):
+			tighten_private_file(self._db_path.with_name(self._db_path.name + suffix))
 
 	@contextmanager
 	def _text_columns_as_bytes(self) -> Iterator[None]:
@@ -2174,7 +2203,9 @@ class CacheStore:
 		if security_id or job_id:
 			composite = f"{security_id}:{job_id}"
 			return f"{account}:{composite}" if account else composite
-		raw = json.dumps(item, sort_keys=True, ensure_ascii=True)
+		# 平台字段可能漂移成超过 4300 位的整数（如 jobType）：json.dumps 会抛
+		# ValueError，先把这类整数归一成 null（与输出层同口径），避免落库崩溃。
+		raw = json.dumps(json_safe_value(item), sort_keys=True, ensure_ascii=True)
 		digest = hashlib.sha256(raw.encode()).hexdigest()
 		return f"{account}:{digest}" if account else digest
 
@@ -2191,7 +2222,10 @@ class CacheStore:
 		with self._conn:
 			for item in items:
 				job_key = self._make_watch_job_key(item, account=account)
-				payload = json.dumps(item, ensure_ascii=True, sort_keys=True)
+				# payload 列只写不读（审计留痕）：先过 json_safe_value 把超过 4300 位
+				# 的整数归一成 null，避免平台字段漂移成超大整数时 json.dumps 抛
+				# ValueError 整批丢弃（与输出层同口径）。
+				payload = json.dumps(json_safe_value(item), ensure_ascii=True, sort_keys=True)
 				# 先 SELECT 再 INSERT 时，两个进程对同一个 watch 同时写入会都看到
 				# 「不存在」，第二个 INSERT 撞主键抛 IntegrityError，被上层误判成
 				# 缓存库损坏（Issue #1509）。INSERT OR IGNORE + UPDATE 的每条语句
@@ -2374,6 +2408,35 @@ class CacheStore:
 			(security_id, job_id, row[0]),
 		)
 
+	@contextmanager
+	def transaction(self) -> Iterator[None]:
+		"""把批量写入合并进单个事务；正常退出提交一次，异常时整体回滚。
+
+		``add_shortlist`` 每条独立 ``commit()``：批量导入中途失败会留下「一半
+		已入库」的部分提交，重试输出还会把上次部分成功误报成早已存在。批量
+		调用方用本上下文把整批写入收进一个事务（与 ``add_shortlist_batch`` 的
+		原子契约同口径）。嵌套调用时只有最外层生效；``add_shortlist`` 在事务
+		内的 ``commit()`` 降级为 no-op，由本上下文统一提交。
+		"""
+		if self._transaction_depths:
+			yield
+			return
+		# 显式开启事务（IMMEDIATE 取写锁）：sqlite3 默认 isolation_level 下的
+		# 隐式事务在嵌套 commit / 读回退时不够可预测，显式 BEGIN 让整批写入
+		# 的原子性不依赖解释器细节。
+		self._conn.execute("BEGIN IMMEDIATE")
+		self._transaction_depths.append(object())
+		try:
+			yield
+		except BaseException:
+			self._transaction_depths.pop()
+			if not self._transaction_depths:
+				self._conn.rollback()
+			raise
+		self._transaction_depths.pop()
+		if not self._transaction_depths:
+			self._conn.commit()
+
 	def add_shortlist(self, item: dict[str, Any]) -> dict[str, Any]:
 		"""加入候选池；同一主键重复加入只刷新本次给出的字段。
 
@@ -2430,7 +2493,8 @@ class CacheStore:
 				1 if source_unspecified else 0,
 			),
 		)
-		self._conn.commit()
+		if not getattr(self, "_transaction_depths", None):
+			self._conn.commit()
 		stored = self.get_shortlist_item(security_id, job_id)
 		return stored if stored is not None else {}
 
