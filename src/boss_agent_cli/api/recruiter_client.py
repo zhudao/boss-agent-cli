@@ -1039,10 +1039,22 @@ class BossRecruiterClient(_BaseHttpClient):
 
 	@staticmethod
 	def _page_error_message(result: Any) -> str:
-		"""从前端代劳返回中提取错误串（reply / exchange 失败信封共用）。"""
+		"""从前端代劳返回中提取错误串（reply / exchange 失败信封共用）。
+
+		只读取白名单里的标量字段：平台响应可能带 token、手机号或大对象，
+		``{result!r}`` 会把它们原样写进错误消息与日志。未知结构只给固定文案。
+		"""
 		if isinstance(result, dict):
-			return str(result.get("error") or "页面未返回可用的结果")
-		return f"页面返回了非预期结果: {result!r}"
+			for key in ("error", "message", "msg"):
+				value = result.get(key)
+				if isinstance(value, str) and value.strip():
+					return value.strip()[:300]
+			for key in ("code", "status"):
+				value = result.get(key)
+				if isinstance(value, (str, int)) and not isinstance(value, bool):
+					return f"{key}={str(value)[:300]}"
+			return "页面未返回可用的结果"
+		return "页面返回了非预期结果"
 
 	@staticmethod
 	def _chat_action_failure_response(
@@ -1719,15 +1731,12 @@ class BossRecruiterClient(_BaseHttpClient):
 
 		if not (isinstance(result, dict) and result.get("ok")):
 			err = self._page_error_message(result)
-			# handleExChange 抛错时动作可能已经发出：文案必须与 ACTION_UNCONFIRMED
-			# 的「先核实」契约一致，不能让 Agent 读成「确定没发出去」（Issue #990）。
-			interrupted = isinstance(result, dict) and result.get("action_interrupted")
+			# 页面在 ok=false 时无法证明动作没发出（handleExChange 抛错、组件在
+			# 派发后异常、confirm 阶段失败都可能发生在请求已发出之后）：信封必须
+			# 无条件带 ACTION_UNCONFIRMED，automation 才会停轮转 verification-required
+			# 而不是回 pending 重发已派发的写（Issue #990）。
 			return self._chat_action_failure_response(
-				message=(
-					f"交换联系方式请求未确认: {err}；{_ACTION_UNCONFIRMED_HINT.format(friend_id=friend_id)}"
-					if interrupted
-					else f"交换联系方式请求失败: {err}"
-				),
+				message=f"交换联系方式请求未确认: {err}；{_ACTION_UNCONFIRMED_HINT.format(friend_id=friend_id)}",
 				payload=self._chat_action_failure_data(
 					action="exchange",
 					friend_id=friend_id,
@@ -1737,7 +1746,7 @@ class BossRecruiterClient(_BaseHttpClient):
 					events=events,
 					extra={"exchange_type": exchange_type, "componentName": component_name},
 				),
-				error_code="ACTION_UNCONFIRMED" if interrupted else None,
+				error_code="ACTION_UNCONFIRMED",
 			)
 
 		matched_ws = self._exchange_ws_matches(events, expected_bits, exchange_type)
