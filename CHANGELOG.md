@@ -4,6 +4,115 @@
 
 ## [Unreleased]
 
+## [4.2.13] - 2026-12-23
+
+[4.2.13 发行说明 / Release notes](docs/releases/4.2.13.md)
+
+### Security
+
+- `crawler/transport.py` 新建 chrome-profile 目录、`crawler/exporter.py` 新建采集产物目录时改走 `services/private_files.py` 的 `ensure_private_directory`，把本次新建的各级目录（含父链 `crawl/`、`crawl/runs/`）与产物文件收紧到与 `cache/`、`resumes/` 同口径的私有权限（目录 0700、文件 0600）：chrome-profile 承载 boss login 播种的登录态（`Default/Cookies` 里的 `wt2` / `bst` / `zp_at` 等加密 token），采集产物承载公司、薪资、地址、职位描述等 PII，此前二者沿用默认 umask（多为 0755），同机其他用户可枚举到采集登录态与采集轨迹；只收紧本次新建的目录，已存在的 profile / 输出目录保持原样，不破坏调用方显式锁定的权限或用户的符号链接布局（Issue #3601，PR #3602）。
+
+### Fixed
+
+- `automation/decision.py` 的 `_scored_decision` 把 `requires_human` 的置信度门从硬编码常量 0.82 改为跟随操作者配置的 `auto_execute_threshold`：此前操作者显式调低阈值对问卷 / 跟进 / 交换联系方式三个动作静默失效，而同 confidence 下由 `decide_action` 直接构造的 `CREATE_INTERVIEW_LEAD` 却照常自动执行，配置契约不一致；改动保留 #3557 的纵深防御语义（`requires_human` 仍是「必须人工」硬信号，`_common_gate` 依旧优先拦截），只把阈值来源从硬编码常量改成配置（Issue #3600，PR #3603）。
+
+## [4.2.12] - 2026-12-23
+
+[4.2.12 发行说明 / Release notes](docs/releases/4.2.12.md)
+
+### Added
+
+- MCP 离线评测新增 `forbidden_arguments` 与 `error_details` 两类断言与 3 个场景：写结果未知（`ACTION_UNCONFIRMED` 的 `error.details` 必须带 `outcome_unknown: true` 与 `replay_safe: false`，不得自动重发）、采集环境风控断点即停（`ENVIRONMENT_RISK` 后 checkpoint 停止，机器下一步不得出现 `crawl resume`）、写操作未确认先停下（未获批准时 `CONFIRMATION_REQUIRED` 且平台请求未发出，不得自行加 `--yes` 越权执行）；fixture 评测从 5/5 扩到 8/8（PR #3598）。
+
+### Changed
+
+- `CONTRIBUTING` 双语、`evals/README` 双语与 `docs/assets/social-preview.html` 的离线评测口径从 5/5 同步到 8/8，场景表补全三条新场景的通过信号与失败信号（PR #3598）。
+
+### Documentation
+
+- 新增 ego-browser 使用边界说明（`docs/maintainer/ego-browser-usage.md`）：人机协作浏览器的适用场景（登录 / 扫码、抓包核对、风控页人工核验、只读探测）、调用方式（先读 `ego-browser skill` 指南，人工介入用 `task.handOff()` 交还用户）、风控硬边界（命中 `ACCOUNT_RISK` / `ENVIRONMENT_RISK` / 安全页 / `RATE_LIMITED` 即停并存 checkpoint，不当风控重试通道）以及与 CLI 运行时浏览器通道的关系（两层通道不混用，CLI 通道选择仍由 `api/browser_source.py` 策略表决定）；`docs/README.md`、`docs/agent-hosts.md`、`docs/integrations/codex.md` 互链（PR #3597）。
+- 新增本地状态目录布局参考（`docs/maintainer/state-layout.md`）：以目录树加逐目录说明给出 `~/.boss-agent/`（或 `--data-dir`）各子目录与文件的用途、写入方与权限口径（数据根 0700、登录态 / AI 密钥 / 缓存 / 简历等敏感目录 0700 与 0600），贡献者与 Agent 宿主可据此理解本地状态而不必读实现（PR #3599）。
+
+## [4.2.11] - 2026-12-23
+
+[4.2.11 发行说明 / Release notes](docs/releases/4.2.11.md)
+
+### Security
+
+- 通用出口脱敏名单补上 BOSS 招聘者会话 Cookie 键名 `bst` / `wbg` / `zp_at`：三者不含 `cookie` / `token` 关键词，通用规则匹配不到，而招聘者登录链路的底层异常会带出三者明文，使登录错误回显把会话凭据泄露到终端、日志与会话记录；`zp_at` 沿用 camelCase 键边界避免 `at` 规则误遮成 `zp_[REDACTED]`，`bst` / `wbg` 改用全 ASCII 边界避免 `boost=` / `debug=` / `weight=` / `best=` 等常用词误伤（Issue #3594，PR #3596）。
+- `auth/browser.py` 的 `_browser_diag` 与两处 `_logger` 异常消息（复用登录态探测 evaluate 失败、页面身份头采集失败）统一先过 `redact_sensitive_text` 再进 stdlib logger 与 stderr，即使未来有人把凭据形态的值拼进诊断也不会绕过全项目一致的脱敏口径，属纵深防御收口（PR #3595）。
+
+## [4.2.10] - 2026-12-23
+
+[4.2.10 发行说明 / Release notes](docs/releases/4.2.10.md)
+
+### Added
+
+- schema native 输出新增顶层 `docs` 段：以仓库内相对路径给出 6 个文档指针（`README.md`、`docs/agent-quickstart.md`、`docs/capability-matrix.md`、`docs/commands.md`、`docs/troubleshooting.md`、`llms.txt`），让宿主 Agent 从契约直接跳到对应文档，不必记住 URL；值为纯加法新键，不影响七键信封与 `schema_version`，与 `llms.txt` 的文档链接同源（Issue #3591）。
+
+### Fixed
+
+- 增量检查脚本 `scripts/check_changed.py` 修复两处缺陷：其一，`merge-base` 结果带尾部换行未 `strip`，使 `git diff --name-only` 以 `rc=128` 退化到三点 diff，而三点 diff 忽略工作区未提交改动，导致「已保存未提交」的改动漏检假绿；同时 `git status --porcelain` 脏路径解析改用 `-z`（NUL 分隔、原样路径），免去空格 / 非 ASCII 的引号与 C 转义并正确处理重命名 / 复制的旧路径（Issue #3589）；其二，`receipt` 检查把回执路径写进「每行一个路径」的临时文件再传路径，修正此前把路径列表当逗号串直接传给 `check_receipt_tags.py --changed-files` 的传参契约不符（Issue #3590，Issue #3592）。
+
+## [4.2.9] - 2026-12-23
+
+[4.2.9 发行说明 / Release notes](docs/releases/4.2.9.md)
+
+### Added
+
+- 新增按改动面选择检查的增量脚本 `scripts/check_changed.py`：用 `git diff --name-only` 取改动面，命中 CONTRIBUTING 分层检查矩阵里某一行的文件后，把对应检查集合（契约 / 命令 / 文档 / 发布 / 依赖）逐个执行并打印「跑了什么」与「为什么选中」，任一失败即整体非零退出；配套 `tests/test_check_changed.py` 与 `scripts/README.md`。依赖 `uv build` / `--fresh-install` 的全新安装验证仍归发布前完整门禁，脚本只保留可快速执行的 `uv lock --check`（Issue #3588）。
+
+### Documentation
+
+- 新增 Agent 主动操作授权域模型 ADR 0006（`docs/adr/0006-agent-admission-mandate-model.md`）：以 Trigger / Ticket / Mandate 重述概念，给出 explicit / inferred / not admitted 三级强度（默认拒绝），并把 record-only 影子模式定为主动能力的默认起点；状态为 Accepted（仅设计，不实现代码），互链平台风控文档与 `automation/safety.py`（Issue #3582）。
+- 架构图双语新增「一图看懂 / At a Glance」小节：一句话定位加 ASCII 数据流图（四条入口 → 命令层 + `wizard/` runner → 平台注册表 → `api/` 客户端 → BOSS 直聘），旁路标注 `~/.boss-agent/` 本地状态与 `automation/`·`crawler/` 五重约束，逐行按东亚宽度测量均不超过 80 列（Issue #3583）。
+- Agent quickstart 双语新增「Agent 输出约定（注意力预算）」小节：下一步只给一个、错误先说做什么再给原因、按影响停止不按努力停止、record-only 四条准则，每条配本仓库真实例子（Issue #3584）。
+- 新增破坏性变更升级指南规约（`docs/maintainer/upgrade-guide.md`）：明确何时必须随变更 PR 附升级说明与迁移映射、写在哪、四列映射格式与本地状态兼容原则；发布清单增补「缺映射表的变更不进入发版批次」核对项，维护者索引登记（Issue #3585）。
+- 能力矩阵双语把每条能力的措辞统一为动词条目（新增「含义 / What it means」列），逐行说明语义；不改计数、不增删条目、不改平台表述（Issue #3586）。
+- 新增局部决策留痕笔记体系（`docs/notes/`）：记录不影响公共契约、但后来者需要知道「当初为什么这么做」的局部取舍，与 ADR 分工；首批入库三条笔记（camelCase 键边界脱敏、CSV 公式前导转义、hr collect 限流收口）（Issue #3587）。
+- 入库小红书推广草稿（`docs/marketing/xiaohongshu/`）：8 卡视觉包、文案与结构化内容，并把版本口径更新到当前 minor；属草稿素材，不随本版对外发布（Issue #3581）。
+
+## [4.2.8] - 2026-12-23
+
+[4.2.8 发行说明 / Release notes](docs/releases/4.2.8.md)
+
+### Security
+
+- 缓存库权限收紧到与 `ai/`、`auth/`、`resumes/` 同口径：`cache/` 目录新建时收紧到 `0700`，SQLite 库文件与 `-wal` / `-shm` 连接后尽力收紧到 `0600`。缓存库装候选池姓名 / 公司、简历关联、搜索响应与 claim 记录，此前裸 `mkdir` 在宽松 umask 下会落成 `0755`、库文件 `0644`，当 `--data-dir` 落在世界可遍历目录时同机其他用户能 `listdir` 读到候选人 PII（Issue #3556）。
+- 职位导出的脱敏键新增 `boss_title`：平台的 `bossTitle` 常带真实姓名 / 联系方式（如「招聘HR·张三 138xxxx」），此前只遮 `boss_name` 等于绕过一半，现在与 `boss_name` 一并遮蔽（Issue #3556）。
+- 自动化执行门控在 `risk_flags` 与置信度阈值之前先检查决策的 `requires_human` 硬信号：任何置位该标记的决策一律跳过，不再自动派发，即使 `risk_flags` 为空、置信度又高，避免高置信决策直发候选人（Issue #3557）。
+- CSV 公式注入防护把前导空白纳入忽略集：Tab 归一成空格后，`"\t=cmd"` 会变成 `" =cmd"` 逃过公式前缀检查，现在空格与换行等控制字符一样先剥离再判定（Issue #3558，Issue #2459 同族）。
+- `recruiter reply` 的正文在入口按参数错误拒绝孤立代理项：此前要到平台请求编码阶段才抛 `UnicodeEncodeError`，会被兜底误判成 `ACTION_UNCONFIRMED`（请求其实从未发出），现在与 `hr greet` 同口径（Issue #3558，Issue #2596 同族）。
+- 交换联系方式失败信封无条件带 `ACTION_UNCONFIRMED`：页面在 `ok=false` 时无法证明动作没发出（`handleExChange` 抛错、组件派发后异常、confirm 阶段失败都可能发生在请求已发出之后），此前只有 `action_interrupted` 才标记，automation 可能回 pending 重发已派发的写（Issue #3560，Issue #990 同族）。
+- 通用出口脱敏修复 cookie 续段吞 ASCII 冒号键名：`cookie=…; <key>: <value>` 里 `x-api-key:` 这类键名不再被当作 cookie 段吞掉、让后续真实值成为无键孤儿漏遮；`Set-Cookie` / `Set-Cookie2` 只遮第一个 cookie-pair，`Path=/`、`HttpOnly` 等属性保留可读（Issue #3565，Issue #1899 同族）。
+- 通用出口兜底已知前缀裸密钥：JWT 三段、OpenAI / OpenRouter `sk-proj-` / `sk-or-v1-`、legacy `sk-` / `ak-` / `rk-`、GitHub `ghp_` 等、Slack `xox[baprs]-`、AWS `AKIA`、Google `ya29.` / `AIza`、GitLab `glpat-` 这类不带键名的明文密钥（服务端回显、dict repr、URL query）一律遮蔽；同时修复 `at` 键过度匹配：`created_at=` / `that=` 等复合键不再被遮成 `created_[REDACTED]`，独立的 `at=abc`（BOSS 主 Cookie）仍正常遮蔽（Issue #3559，Issue #2337 同族）。
+- 通用出口按值形态遮蔽邮箱与大陆手机号 PII：错误 details、自由文本和 Logger 里嵌入的 `local@domain.tld` 与 11 位 `1[3-9]` 手机号（可带 `+86` 与分组分隔符）不再原样带出。`git@github.com` 这类 VCS 远端账号保留原样，版本号点段、`@2x` 视网膜资源与更长数字串不误伤（Issue #3567，Issue #3563 同族）。
+- 交互向导的菜单选项与渲染面板统一先脱敏再渲染：平台自由文本里嵌入的 `token=` / `wt2=` / `__zp_stoken__=` 等凭据形态不再出现在终端、截图与会话日志里，与 `render_error` / `_terminal_text` 同口径（Issue #3561）。
+- `me` 命令 user 段的姓名 / 邮箱 / 手机号 / 头像统一输出 `[REDACTED]`（JSON 与终端一致）：出口脱敏只按凭据类键名匹配，`name` / `phone` / `email` 这类正常业务字段此前会原样回显个人资料；`identity` 平台身份枚举保留，空值保持空串不伪装（Issue #3564）。收藏聚合的截断判定同步收紧：只有平台明确 `hasMore=False` 才算列表结束，缺失 / null / 类型漂移都标记不完整（Issue #2956 / #3233 同族）；`search` 的 `page` / `pageSize` 在 client 层再钳制一次，`raw_params` 不能绕开可信区间（Issue #2550 同族）。
+
+### Fixed
+
+- 同一职位的 greet 与 apply 不再重复写平台端点：二者在平台层落到同一个写端点 `friend/add.json`（建会话即打招呼；apply 请求体是 greet 去掉 greeting 的子集），同一 `(account, job_id)` 上二者是同一次平台写。预约时在同一写事务内检查跨动作记录：任一动作已有 pending / sent 即视为同一物理写，本次不再发送，并撤销本次多写的 pending，避免留下从未发送的 phantom 预约（Issue #3568）。
+- 招聘者分页错误不再回显原始响应对象：`_page_error_message` 只读取白名单里的标量字段（`error` / `message` / `msg`，或 `code` / `status`），平台响应可能带 token、手机号或大对象，此前 `{result!r}` 会把它们原样写进错误消息与日志；未知结构只给固定文案（Issue #3569）。
+- `boss clean` 的释放字节显示统一为 GB 进位：清理大缓存（≥ 1 GB）时，信封 `total_bytes_freed_display` 与逐行展示同为 GB，而不是上千 MB（Issue #3577）。
+- 缓存事务内连接级 commit 守卫真正生效：`_GuardedConnection` 的事务深度列表此前只挂在 store 上，连接对象的 `commit()` 用 `getattr` 探测不到、事务内仍会提交，批量导入中途的部分写入可能提前落库。现在深度列表同步挂到连接上，事务内连接级 commit 降级为 no-op，提交由最外层统一执行（Issue #3579 / #3574）。
+- `hr collect` 在写请求已派发后命中限流（HTTP 429 / 业务码 9）时按结果未知收口：服务端可能已收到收藏请求，`RATE_LIMITED` 的可重试语义会诱导 Agent 重放即重复写入。现在与传输层写派发收口同口径，返回 `ACTION_UNCONFIRMED` 并指引先到官方页核对收藏星标（Issue #3580 / #3573）。
+
+### Changed
+
+- 发布门禁加固：`verify_release.py` 的 sdist 完整性校验增加反向校验（不得混入本应排除的文件），报告与错误输出的凭据脱敏扩展到 `Authorization: Basic`、`Cookie` / `Set-Cookie` 头与环境变量式敏感键；发布工作流在公开 GitHub Release 前把已上传资产取回重算 SHA-256，与独立回执逐项比对，任一不符草稿保持未公开（Issue #3566 / #3571）。
+- 回执演练门禁不再空转：`rehearse-receipt.yml` 拉全历史、从本 PR 实际变更的回执文件名推导 tag，并断言与 `pyproject.toml` 版本一致，不一致直接失败并给出修法；`check_receipt_tags.py` 把推导逻辑收敛成可测的纯函数（Issue #3563）。
+
+### Documentation
+
+- README 双语整理结构并补全 AI 子命令清单（Issue #3562）；离线测试规模数字更新到 1.3 万项（Issue #3572）。
+- 发版清单增补「一律问脚本」判定原则与「对话确认 vs 无人值守」双通道授权语义（Issue #3575）；CONTRIBUTING 双语新增按改动面分层的本地检查矩阵（Issue #3576）。
+- 新增待授权推广素材草稿（`docs/marketing/promotion-pack.md`），不随本版对外发布（Issue #3570）。
+
+### Added
+
+- 新增分层架构守卫测试：离线断言模块分层依赖方向（命令 / 服务 / API 不得反向依赖），防止后续改动悄悄打破既有分层边界（Issue #3578）。
+
 ## [4.2.7] - 2026-12-21
 
 [4.2.7 发行说明 / Release notes](docs/releases/4.2.7.md)

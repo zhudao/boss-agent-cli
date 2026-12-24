@@ -13,7 +13,7 @@ boss-agent-cli 的公开文档都收在这里。第一次接触先从「入门�
 - [能力矩阵](capability-matrix.md) — CLI / JSON / MCP / Python API 的能力对照
 - [架构](architecture.md) — 模块分层、平台抽象、workflow 与状态
 - [平台抽象](platform-abstraction.md) — Platform / RecruiterPlatform 双注册表
-- 发布说明 — 各版本变更与迁移细节：[4.0.0](releases/4.0.0.md) · [4.1.0](releases/4.1.0.md) · [4.2.0](releases/4.2.0.md) · [4.2.1](releases/4.2.1.md) · [4.2.2](releases/4.2.2.md) · [4.2.3](releases/4.2.3.md) · [4.2.4](releases/4.2.4.md) · [4.2.5](releases/4.2.5.md) · [4.2.6](releases/4.2.6.md) · [4.2.7](releases/4.2.7.md)
+- 发布说明 — 各版本变更与迁移细节：[4.0.0](releases/4.0.0.md) · [4.1.0](releases/4.1.0.md) · [4.2.0](releases/4.2.0.md) · [4.2.1](releases/4.2.1.md) · [4.2.2](releases/4.2.2.md) · [4.2.3](releases/4.2.3.md) · [4.2.4](releases/4.2.4.md) · [4.2.5](releases/4.2.5.md) · [4.2.6](releases/4.2.6.md) · [4.2.7](releases/4.2.7.md) · [4.2.8](releases/4.2.8.md) · [4.2.9](releases/4.2.9.md) · [4.2.10](releases/4.2.10.md) · [4.2.11](releases/4.2.11.md) · [4.2.12](releases/4.2.12.md) · [4.2.13](releases/4.2.13.md)
 
 ## Agent 接入
 
@@ -38,6 +38,7 @@ boss-agent-cli 的公开文档都收在这里。第一次接触先从「入门�
 ## 架构决策（ADR）
 
 - [ADR 索引](adr/README.md) — 已记录的关键架构决策
+- [局部决策笔记](notes/README.md) — ADR 之外的实现取舍留痕，按日期命名
 
 ## 维护者
 
@@ -47,6 +48,8 @@ boss-agent-cli 的公开文档都收在这里。第一次接触先从「入门�
 - [README badge 政策](maintainer/readme-badge-policy.md)
 - [冒烟测试](maintainer/smoke-testing.md)
 - [信封 command 迁移设计](maintainer/envelope-command-migration.md)
+- [破坏性变更与升级指南约定](maintainer/upgrade-guide.md)
+- [ego-browser 使用边界](maintainer/ego-browser-usage.md) — 何时用 ego lite、怎么调用、不绕过风控
 
 ## 研究记录
 
