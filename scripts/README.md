@@ -31,7 +31,7 @@ uv run python scripts/check_changed.py --base <ref>    # 指定基线 ref
 
 ## check_receipt_tags.py
 
-`rehearse-receipt` 门禁的守卫：从本次变更的 `release-receipts/*.toml` 文件名推导发布 tag，并断言它与 pyproject 版本推导的 tag 一致。不一致（例如新增回执却没有 bump 版本）时以非零状态退出并给出修法，避免演练重建旧版本、让新回执逃过校验。
+`rehearse-receipt` 门禁的守卫：从本次变更的 `release-receipts/*.toml` 或 `release-receipts/*.constraints` 文件名推导发布 tag，并断言它与 pyproject 版本推导的 tag 一致。同一版本同时修改两种回执文件时只保留一个 tag；不一致（例如新增回执却没有 bump 版本）时以非零状态退出并给出修法，避免演练重建旧版本、让新回执逃过校验。
 
 ```bash
 git diff --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD > /tmp/changed.txt
@@ -126,3 +126,14 @@ uv run scripts/package_portable.py --wheel dist/boss_agent_cli-*.whl   # 复用�
 ```bash
 uv run python scripts/update_contributors.py
 ```
+
+## generate_state_schema_snapshot.py
+
+生成 `cache/boss_agent.db` 的表结构快照，写入 `docs/maintainer/state-schema.snapshot.json`（`sqlite_master` 全部对象 DDL + 关键 PRAGMA，键排序、无时间戳、不含本机路径）。在临时目录用 `CacheStore` 走一遍全新库初始化路径导出，不触碰真实数据目录。
+
+```bash
+uv run python scripts/generate_state_schema_snapshot.py            # 写入快照文件
+uv run python scripts/generate_state_schema_snapshot.py --stdout   # 只打印不落盘
+```
+
+表结构变更后必须同 PR 重新生成快照，并按 `docs/maintainer/upgrade-guide.md` 写升级说明；守卫测试 `tests/test_state_schema_snapshot.py` 在快照漂移时失败。

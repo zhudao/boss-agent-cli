@@ -164,6 +164,8 @@ boss schema --format mcp-tools        # Model Context Protocol Tools
 
 三个工具格式均来自运行时共享的 92 个 MCP 工具目录，名称与输入参数保持一致；原生格式继续按 39 个顶层命令描述 CLI。
 
+高价值「易混对」工具（只读查询 vs 写操作、需确认的写、record-only 建议等）的描述末尾附带可选的 `usage` 选择指引（【适用范围】/【何时使用】/【何时避免】/【替代方案】）；三种工具格式导出与运行时 `tools/list` 共用指引来源，native schema 不承载本批提示。其余工具描述不变，语义与覆盖范围见 [工具选择指引](tool-usage-metadata.md)。
+
 输出可直接喂给对应 host，无需手写适配。
 
 延伸阅读：
@@ -173,6 +175,8 @@ boss schema --format mcp-tools        # Model Context Protocol Tools
 ## 5) Agent 输出约定（注意力预算）
 
 本节是文档约定，不改变任何命令的运行时行为。目标只有一个：让一次输出尽量少占用宿主 Agent 与真人的注意力——信封里只放真正需要被读、被执行的内容，其余留给人。以下四条与 `src/boss_agent_cli/display.py` 的 hints 生成逻辑一一对应，可直接对照实现。
+
+本节只约定「放多少」；具体措辞——哪些词可以出现在用户面前、`error.message` 与 `recovery_action` 该怎么写——见 [面向用户文案原则](copy-guidelines.md)。
 
 ### 5.1 下一步只给一个，且只在需要行动时出现
 

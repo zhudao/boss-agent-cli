@@ -12,7 +12,7 @@ import httpx
 
 from boss_agent_cli.config import DEFAULT_REQUEST_DELAY
 from boss_agent_cli.api.browser_source import CHANNEL_CDP, resolve_policy
-from boss_agent_cli.api.browser_urls import DEFAULT_CDP_URL
+from boss_agent_cli.api.browser_urls import DEFAULT_CDP_URL, is_secure_zhipin_url
 from boss_agent_cli.api.cdp_risk_lock import unlock_operator_actions
 from boss_agent_cli.api.request_budget import risk_lock_status as lock_status
 from boss_agent_cli.auth.browser import probe_cdp
@@ -20,6 +20,7 @@ from boss_agent_cli.auth.cookie_extract import extract_cookies
 from boss_agent_cli.auth.health import assess_auth_health, auth_config_for_platform
 from boss_agent_cli.auth.manager import AuthManager
 from boss_agent_cli.commands._doctor_checks import _add_live_probe_checks, _add_quality_baseline_checks, _doctor_command
+from boss_agent_cli.services.private_files import ensure_private_directory
 from boss_agent_cli.output import is_local_io_error
 from boss_agent_cli.display import (
 	boss_command_for_ctx,
@@ -329,9 +330,17 @@ def doctor_cmd(ctx: click.Context, live_probe: bool, probe_cookies: bool) -> Non
 		add_check("network", "warn", "本地风险锁未解除，未发送平台网络探测")
 	else:
 		try:
-			resp = httpx.get(config.site_url, timeout=5, follow_redirects=True)
-			status = "ok" if resp.status_code < 400 else "warn"
-			add_check("network", status, f"访问 {config.site_host} 返回 HTTP {resp.status_code}")
+			resp = httpx.get(config.site_url, timeout=5, follow_redirects=False)
+			if not is_secure_zhipin_url(str(resp.url)):
+				add_check(
+					"network",
+					"warn",
+					f"访问 {config.site_host} 重定向到非 HTTPS 官方域名，已拒绝该响应",
+					"检查网络、代理或风控拦截",
+				)
+			else:
+				status = "ok" if 200 <= resp.status_code < 300 else "warn"
+				add_check("network", status, f"访问 {config.site_host} 返回 HTTP {resp.status_code}")
 		except Exception as e:
 			add_check("network", "warn", f"访问 {config.site_host} 失败: {e}", "检查网络、代理或风控拦截")
 
@@ -377,7 +386,10 @@ def doctor_cmd(ctx: click.Context, live_probe: bool, probe_cookies: bool) -> Non
 
 	# 6) Data dir writable
 	try:
-		auth_health.auth_dir.mkdir(parents=True, exist_ok=True)
+		# auth/ 装登录态，属敏感目录：doctor 可能先于 TokenStore 创建它，必须
+		# 走 ensure_private_directory 收紧到 0700，不能裸 mkdir 按 umask 落盘
+		# （Issue #3610 全仓扫描发现的同类遗漏）。
+		ensure_private_directory(auth_health.auth_dir)
 		# 唯一临时文件名 + mkstemp 的 O_CREAT|O_EXCL（POSIX 上还带 O_NOFOLLOW）：
 		# 不写穿调用前已存在的 auth/.doctor-write-test 符号链接，也不删除用户
 		# 预置的路径（Issue #1498）。只清理本次创建的文件。

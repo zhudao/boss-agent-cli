@@ -148,6 +148,22 @@ def test_security_and_readme_link_platform_risk_docs():
 	assert "docs/platform-risk.md" in read("SECURITY.md")
 
 
+def test_keynote_animation_marks_historical_render_source():
+	"""旧成片源的画面计数必须明确不代表当前能力口径。"""
+	zh = read("demo/keynote-animation/README.md")
+	en = read("demo/keynote-animation/README.en.md")
+	storyboard = json.loads(read("demo/keynote-animation/storyboard.json"))
+	scenes = read("demo/keynote-animation/scenes.js")
+
+	assert "历史渲染源" in zh
+	assert "不代表当前能力口径" in zh
+	assert "historical render source" in en.lower()
+	assert "not the current capability source" in en.lower()
+	assert storyboard["metrics"] == {"commands": 39, "recruiter_subcommands": 13, "mcp_tools": 77}
+	assert "Historical render source" in storyboard["render_status"]
+	assert "Historical render source" in scenes
+
+
 def test_scripts_readme_indexes_every_script():
 	"""scripts/README.md 必须索引每个可执行脚本。
 
@@ -365,6 +381,30 @@ def test_marketing_submission_doc_marks_itself_as_historical_snapshot():
 	assert "2026-08-27 快照" in content
 
 
+def test_xiaohongshu_current_copy_matches_released_version_and_marks_stale_images():
+	"""当前推广文案跟随包版本；旧版渲染图必须明确标成不可发布。"""
+	from boss_agent_cli import __version__
+
+	readme = read("docs/marketing/xiaohongshu/README.md")
+	material = read("docs/marketing/xiaohongshu/promotion-material.md")
+	content = json.loads(read("docs/marketing/xiaohongshu/content.json"))
+	required_facts = content["brief"]["required_facts"]
+	copy = "\n".join(
+		[
+			content["content"]["title"],
+			*(paragraph for card in content["content"]["cards"] for paragraph in card.get("paragraphs", [])),
+			*(item for card in content["content"]["cards"] for item in card.get("items", [])),
+		]
+	)
+
+	assert f"boss-agent-cli {__version__}" in required_facts
+	assert f"当前版本 {__version__}" in copy
+	assert f"`{__version__}`" in readme
+	assert f"`{__version__}`" in material
+	assert "不可直接上传" in readme
+	assert "重建并逐页复核前不得作为当前素材发布" in readme
+
+
 def test_codeowners_paths_exist():
 	"""CODEOWNERS 里的路径必须真实存在。
 
@@ -552,6 +592,7 @@ def test_update_contributors_pr_runs_required_checks():
 	create_pr = workflow["jobs"]["update-contributors"]["steps"][2]["with"]
 
 	assert create_pr["commit-message"] == "chore: 更新贡献者名单"
+	assert create_pr["title"] == "chore: 更新贡献者名单"
 	assert "skip ci" not in create_pr["commit-message"].lower()
 
 

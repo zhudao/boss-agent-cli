@@ -21,6 +21,7 @@ SCHEMA_DATA = {
 		"commands": "docs/commands.md",
 		"troubleshooting": "docs/troubleshooting.md",
 		"llms_txt": "llms.txt",
+		"tool_usage_metadata": "docs/tool-usage-metadata.md",
 	},
 	"commands": {
 		"login": {
@@ -1240,6 +1241,7 @@ SCHEMA_DATA = {
 					},
 					"--temperature": {"type": "float", "default": None, "minimum": 0, "description": "生成温度"},
 					"--max-tokens": {"type": "int", "default": None, "minimum": 1, "description": "最大令牌数"},
+					"--timeout-seconds": {"type": "int", "default": None, "minimum": 1, "description": "单次 AI 请求的等待上限（秒），默认 60"},
 				},
 				"local": {
 				"description": "本地模型管理：查看配置、下载、导入与健康检查。",

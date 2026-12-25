@@ -90,6 +90,13 @@
 - **workflow-locks/**：wizard workflow 执行锁
 - **权限**：目录 0700；库文件由 `ensure_private_directory` 创建并收紧
 
+### boss_agent.db 表结构快照
+
+- **快照位置**：`docs/maintainer/state-schema.snapshot.json`，记录 `sqlite_master` 全部对象 DDL 与关键 PRAGMA（键排序、无时间戳、不含本机路径）。
+- **守卫**：`tests/test_state_schema_snapshot.py` 在临时目录按当前代码建库导出结构并与快照比对，schema 漂移未同步更新快照时测试失败。
+- **重新生成**：`uv run python scripts/generate_state_schema_snapshot.py`。
+- **破坏性变更动作**：同 PR 重新生成快照，并按 [upgrade-guide.md](upgrade-guide.md) 写升级说明；兼容性判定（是否只增不改、是否需迁移路径或重建指引）见该文件「本地状态的兼容原则」与「表结构快照与漂移守卫」两节。
+
 ### resumes/
 
 - **写入方**：`resume/store.py`（ResumeStore）、`boss resume import` 命令
@@ -118,13 +125,16 @@
 - **pending-actions.jsonl**：JSONL 追加队列，待执行的动作
 - **human-review-queue.jsonl**：需人工审核的动作队列
 - **action-log.jsonl**：已完成动作的执行日志
+- **interview-leads.csv**：面试线索表（candidate_key 为候选人平台昵称）
 - **.control-lock.sqlite3**：自动化控制锁（SQLite 锁，Issue #1251）
 - **archive/**：历史归档
+- **权限**：目录由 `ensure_private_directory` 创建并收紧（0700）；队列 JSONL 首建收紧到 0600（已存在的旧文件不追溯，Issue #3610）
 
 ### models/
 
 - **写入方**：`ai/local_models.py`（本地模型导入）
 - **内容**：每个模型一个子目录，含 manifest 与配置；模型权重通常外置
+- **权限**：目录由 `ensure_private_directory` 创建并收紧（0700，Issue #3610）
 
 ## 安全说明
 
@@ -132,8 +142,8 @@
 
 | 类型 | 权限 | 适用路径 |
 |------|------|----------|
-| 目录 | 0700 | 数据根目录、`auth/`、`ai/`、`cache/`、`resumes/` |
-| 文件 | 0600 | `session.enc`、`salt`、`api_key.enc` |
+| 目录 | 0700 | 数据根目录、`auth/`、`ai/`、`cache/`、`resumes/`、`automation/`、`models/` |
+| 文件 | 0600 | `session.enc`、`salt`、`api_key.enc`、`automation/` 队列 JSONL 首建 |
 
 实现位于 `services/private_files.py`：
 

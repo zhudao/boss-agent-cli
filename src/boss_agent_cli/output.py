@@ -9,6 +9,7 @@ import click
 
 from boss_agent_cli.schema.error_codes import ERROR_CODES
 from boss_agent_cli.services.operation_identity import SCHEMA_VERSION, WireIdentity, output_identity
+from boss_agent_cli.services.text_files import strip_control
 
 #: 日志级别取值域：`--log-level` 的 Choice 与 `config set log_level` 共用，
 #: 未知级别不会被 Logger 拒绝，而是静默回退到 error 阈值。
@@ -319,11 +320,13 @@ _HOST_AFTER_USERINFO = re.compile(
 	r"(?:(?:[A-Za-z0-9][A-Za-z0-9\-]*\.)+[A-Za-z0-9\-]+(?::\d+)?"
 	r"|[A-Za-z0-9][A-Za-z0-9\-]*:\d+"
 	r"|localhost(?::\d+)?"
-	r"|\[[0-9A-Fa-f:]+\](?::\d+)?)(?![\w.\-:])"
+	r"|\[[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9._~-]+)?\](?::\d+)?)(?![\w.\-:])"
 )
 # 简单口令沿用原有宽松主机口径（如 https://user:pass@host/p）；只有口令本身
 # 含 @ / / 时才要求上面的严格主机，避免把 URL 路径里的 @ 当成 userinfo。
-_LOOSE_HOST_AFTER_USERINFO = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]*(?::\d+)?(?![\w.\-:])")
+_LOOSE_HOST_AFTER_USERINFO = re.compile(
+	r"(?:[A-Za-z0-9][A-Za-z0-9.\-]*(?::\d+)?|\[[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9._~-]+)?\](?::\d+)?)(?![\w.\-:])"
+)
 
 
 def _redact_url_userinfo(match: re.Match[str]) -> str:
@@ -720,6 +723,7 @@ SYSEXITS_EXIT_CODES: dict[str, int] = {
 	"REQUEST_BUDGET_EXHAUSTED": 75,
 	"LOGIN_TIMEOUT": 75,
 	"BROWSER_NAV_TIMEOUT": 75,
+	"AI_TIMEOUT": 75,
 	"WORKFLOW_TIMEOUT": 75,
 	"WORKFLOW_BUSY": 75,
 	"CRAWL_BUSY": 75,
@@ -760,7 +764,12 @@ def write_document_stdout(text: str) -> None:
 	重定向与管道：按 UTF-8 字节写出，文件内容与 ``-o`` 写出的 UTF-8 文件一致，
 	HTML 的 ``<meta charset="UTF-8">`` 不会与实际编码矛盾。终端：按 stdout 的
 	实际编码归一后写出，避免中文 Windows（cp936）控制台因个别字符整条失败。
+
+	平台文本里的 ESC / OSC / CSI 在出口统一剥离（Issue #3618）：tty 分支与
+	重定向分支同口径，重定向后再 ``cat`` 不会触发终端注入；渲染服务（digest /
+	chat / job 导出）已各自剥过，这里是纵深防御，重复剥离幂等。
 	"""
+	text = strip_control(text)
 	stream = sys.stdout
 	isatty = getattr(stream, "isatty", None)
 	if callable(isatty) and isatty():

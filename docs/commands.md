@@ -371,6 +371,17 @@ boss hr download-resume <friend_id> --message-id <attachment_mid> --output ./res
 
 > 支持 Claude 4.7 / GPT-5 / DeepSeek-V3 / Qwen3 等最新模型，详见 [推荐模型与入口](integrations/ai-models.md)。
 
+AI 配置项（`boss ai config` 查看与设置）：
+
+| 配置项 | 默认值 | 含义 |
+| --- | --- | --- |
+| `ai_provider` / `ai_model` / `ai_base_url` | `null` | 提供商、模型名与自定义端点 |
+| `ai_temperature` | `0.7` | 生成温度 |
+| `ai_max_tokens` | `4096` | 单次请求的输出上限 |
+| `ai_timeout_seconds` | `60` | 单次 AI 请求的客户端等待上限（秒），正整数；超时返回 `AI_TIMEOUT`，用 `boss ai config --timeout-seconds` 调大，或调小 `--max-tokens`、换更快的模型 |
+
+手工编辑 `ai/config.json` 写入非法类型或越界值（字符串、数组、`0`、负数）时，`ai config` / `ai local status` 与执行路径一致返回 `CONFIG_INVALID` 并给出修复命令，不会静默套用默认值。
+
 简历名是自由文本，可含空格、引号与 shell 元字符。所有以简历名为参数的后继提示（`resume show` / `edit` / `export` / `delete`，含错误消息正文）都按 POSIX shell 规则转义，`shlex.split` 后还原为同一个名字；`resume list` 与 `resume show` / `clone` 遇到损坏文件返回 `RESUME_FILE_INVALID`，给出的 `resume delete` 提示同样可直接复制执行。空名以及拼成 `<name>.json` 后超过文件系统文件名上限的名称，在 `resume`、`ai`、`agent crawl` 与向导入口都按 `INVALID_PARAM` 拒绝，不会先访问路径再把 ENAMETOOLONG 报成「简历损坏」或带出本机绝对路径。
 
 本地简历全部存放在 `--data-dir` 的 `resumes/` 下，因此简历族的后继与恢复提示都显式携带该目录：`resume init` / `list` / `show` / `edit` / `delete` / `export` / `import` / `clone` / `diff` / `link` / `applications` 的 `hints.next_actions`、终端 `next_steps`、错误的 `recovery_action`，以及损坏文件的 `operator_actions` 都指回产生这份简历的目录；`resume link` 后继的 `apply`、取参用的 `search` 与 `init` 后的 `me` 也在同一目录。换一个工作目录照抄提示时，仍操作同一份简历与职位关联，而不会在默认目录另建一份或读取另一个账号的缓存。
@@ -395,6 +406,8 @@ AI 命令同样读取 `--data-dir` 中的 AI 配置、`resumes/`、候选池与�
 `clean --pending-recruiter-location <friend_id>` 来自 `hr location` 的同类信封：只删除该会话的 pending 工作地点预约，已发出的卡片记录与其他会话不变。同样先备份、预览再执行，也不进 MCP 参数面。
 
 `config list` / `get` / `set` / `reset` 的后继命令与 `INVALID_PARAM` 恢复提示保留本次 `--data-dir` 与平台：未知配置项、非法取值与写入成功后的 `config get` / `config list` / `config set` 示例都携带经过 shell 参数转义的绝对目录，照抄即读写同一份 `config.json`，不会在默认目录另建配置。TTY 的「下一步」列表按字面渲染命令文本，目录含 `[bold]` 等 Rich 标签时不会被改写或中断输出。
+
+`config get` / `config list` 的 `value` 对结构化键（`automation` / `crawl`）同样返回运行时生效值：与标量键同口径，展示「默认 + 覆盖」合并后的完整字典（如只配 `mode` 时也能看到正在生效的 `human_review_threshold` / `auto_execute_threshold`），`automation` 走 `agent run` / `train` 的同一解析器、`crawl` 与采集命令共用同一合并。config.json 里确有该键的覆盖时，原始覆盖片段另在 `override` 字段给出；无覆盖的键不带该字段，标量键输出结构不变。手工改坏的 `automation` 段无法合并出可信生效值时，`value` 退回原始覆盖并带 `override`，`config reset` 仍是修复入口。
 
 `stats` / `interviews` / `cities` / `platforms` 的后继提示同样保留本次 `--data-dir`：漏斗统计的 `search` / `apply` / `pipeline` / `follow-up` 与 HTML 报表内的建议、面试列表后的 `search`、城市列表后的 `search --city`、平台清单逐个生成的 `--platform <名称> status`（以及兜底 `status` / `schema`）都携带经过 shell 参数转义的绝对目录，照提示执行时读写同一份缓存、登录态与索引。
 

@@ -162,6 +162,8 @@ boss schema --format mcp-tools
 
 All three tool formats use the shared runtime catalog of 92 MCP tools, with matching names and input parameters. Native schema continues to describe the CLI's 39 top-level commands.
 
+High-value "confusable pair" tools (read-only query vs write, writes requiring confirmation, record-only suggestions, and so on) carry optional `usage` selection guidance appended to their descriptions ([target]/[when to use]/[when to avoid]/[alternatives]). The three tool-format exports and runtime `tools/list` share this guidance source; native schema does not carry this batch of guidance. Other tool descriptions are unchanged; see [Tool Usage Metadata](tool-usage-metadata.en.md) for semantics and coverage.
+
 Further reading:
 - [Agent Host Examples](agent-hosts.en.md)
 - [Capability Matrix](capability-matrix.en.md)
@@ -169,6 +171,8 @@ Further reading:
 ## 5) Agent output conventions (attention budget)
 
 This section is a documentation convention; it does not change any command's runtime behavior. It has one goal: make each output consume as little host-agent and operator attention as possible — the envelope should carry only what genuinely needs to be read or executed, and leave the rest to humans. The four rules below map one-to-one to the hints generation logic in `src/boss_agent_cli/display.py` and can be checked against the implementation.
+
+This section only agrees on how much goes into an output; for the wording itself — which words may appear in front of a user, and how to write `error.message` and `recovery_action` — see [User-Facing Copy Guidelines](copy-guidelines.en.md).
 
 ### 5.1 Give one next step, and only when action is required
 

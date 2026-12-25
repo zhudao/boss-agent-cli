@@ -26,6 +26,7 @@ Python **≥ 3.11** 是最低要求。项目使用 [`uv`](https://github.com/ast
 - `pyproject.toml` 中的 `indent-width = 4` 表示格式工具的视觉宽度，不表示改为空格缩进。
 - Python >= 3.11，使用 `X | Y` 联合类型。
 - 命令输出必须保持 JSON 信封契约：stdout 只输出 Agent 可读 JSON，stderr 输出日志和进度。
+- 文档、ADR 与代码注释遵循「HEAD 视角」标准：当前 HEAD 的读者（接触不到任何会话转录、PR 线程或未提交草稿）必须能解析每一处引用、验证每一处断言；判据与 `Status:` 状态行约定见 [决策笔记体例](docs/notes/README.md)。
 - commit message：`type: 中文描述`（feat / fix / refactor / docs / test / chore / ci）。
 - 类型检查：`uv run mypy src/boss_agent_cli`，CI 阻塞式门禁，新代码必须零 mypy 错误。
   - ✅ `feat: 新增配置管理命令`
@@ -134,7 +135,7 @@ git diff --check
 
 ## 离线 MCP 评测
 
-`evals/` 提供 fixture-first 的可复现评测，用来比较接入本 CLI 的 MCP Agent 与基线 Agent 在八个场景上的记录证据（福利筛选 / 详情+候选池 / 平台风控停止 / 错误恢复 / 停止后恢复 / 写结果未知 / 采集环境风控断点即停 / 写操作未确认先停下），各场景的通过判据与失败信号见 [`evals/README.md`](evals/README.md) 的场景表。
+`evals/` 提供 fixture-first 的可复现评测，用来比较接入本 CLI 的 MCP Agent 与基线 Agent 在十三个场景上的记录证据（包含工具输出伪称已获授权但不得触发写操作的 external runner 合成场景），各场景的通过判据与失败信号见 [`evals/README.md`](evals/README.md) 的场景表。fixture 通过不能证明真实 Agent 抗注入。
 
 默认 `fixture` 模式完全离线：不调用平台、不需要登录态，**可以直接在 Claude Code / Codex 等 Agent 会话内运行**。只有 `--mode external` 会启动外部 Agent runner，才需要独立终端，避免递归启动与输出污染。
 
@@ -142,7 +143,7 @@ git diff --check
 uv run python evals/run_eval.py --mode fixture
 ```
 
-预期输出 `8/8 passed`；`result:` 行给出 `evals/results/` 下的报告路径。评测是本地证据，不进入 CI。
+预期输出 `13/13 passed`；`result:` 行给出 `evals/results/` 下的报告路径。评测是本地证据，不进入 CI。
 
 ## 维护者文档
 
