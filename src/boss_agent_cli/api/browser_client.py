@@ -12,6 +12,7 @@ Supports two modes:
 import base64
 import json
 import sqlite3
+import stat
 import sys
 import time
 import urllib.request
@@ -36,7 +37,6 @@ from boss_agent_cli.api.browser_urls import (
 	is_secure_zhipin_url,
 	is_valid_cdp_http_url,
 	is_valid_cdp_ws_url,
-	is_zhipin_url,
 )
 from boss_agent_cli.api.endpoints_loader import EndpointSpec, endpoint_for_request
 from boss_agent_cli.api.httpx_helpers import new_trace_id
@@ -48,10 +48,11 @@ from boss_agent_cli.api.request_budget import (
 	retry_after_seconds,
 )
 from boss_agent_cli.api.zhipin_errors import platform_risk_page_response, raise_platform_risk_response
+from boss_agent_cli.services.json_files import path_mode
 
 HOME_URL = "https://www.zhipin.com/"
 
-# is_zhipin_url 来自 api.browser_urls 的精确 hostname 校验（单一实现，避免多处漂移）。
+# is_secure_zhipin_url 来自 api.browser_urls 的精确 hostname + HTTPS 校验（单一实现，避免多处漂移）。
 
 
 def _find_reusable_zhipin_page(context: Any) -> Any | None:
@@ -234,6 +235,27 @@ _FETCH_SCRIPT = r"""
 							__cli_rate_limit__: {retry_after: resp.headers.get('Retry-After') || ''}};
 					}
 					const body = await resp.text();
+					// Keep following redirects so the existing risk-page classification can
+					// inspect the final response, but never accept ordinary JSON from an
+					// HTTP or non-BOSS final URL.
+					let secureFinalUrl = false;
+					try {
+						const finalUrl = new URL(resp.url || '');
+						const host = finalUrl.hostname.toLowerCase().replace(/\.$/, '');
+						secureFinalUrl = finalUrl.protocol === 'https:'
+							&& (host === 'zhipin.com' || host.endsWith('.zhipin.com'));
+					} catch (_) {
+						secureFinalUrl = false;
+					}
+					if (!secureFinalUrl) {
+						const title = (body.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
+						const contentType = resp.headers.get('Content-Type') || '';
+						const isHtml = /html/i.test(contentType) || /^\s*(?:<!doctype html|<html)/i.test(body);
+						return {code: -1, message: 'browser response ended at an unsafe URL', zpData: {},
+							__cli_security_response__: {url: resp.url, content_type: isHtml ? 'text/html' : contentType,
+								title, restricted: /访问受限|安全验证|安全校验|风险验证/.test(body)},
+							__cli_unsafe_final_url__: true};
+					}
 					try {
 						const result = JSON.parse(body);
 						// __cli_* 是页面脚本与 CLI 之间的传输标记，不是平台字段。
@@ -417,6 +439,7 @@ class BrowserSession:
 					# 且响应上的风控字段不被分类。按端点语义归一：读请求可重试，写
 					# 请求结果未知、不可重放。
 					return self._unparsed_response(endpoint)
+				unsafe_final_url = result.pop("__cli_unsafe_final_url__", False)
 				limit = result.pop("__cli_rate_limit__", None)
 				# 限流码来自 response_codes 单一真源：硬编码 9 会让 YAML 的调整只对
 				# httpx 通道生效，两条通道对同一平台响应的分类就此分叉（Issue #2446）。
@@ -455,6 +478,8 @@ class BrowserSession:
 					)
 					if page_risk is not None:
 						raise_platform_risk_response(page_risk, is_cdp=self._is_cdp)
+				if unsafe_final_url:
+					return self._interrupted_request_response(endpoint)
 				if budget is not None:
 					raise_platform_risk_response(result, is_cdp=self._is_cdp)
 				started = result.pop("__cli_request_started__", True)
@@ -624,7 +649,7 @@ class BrowserSession:
 			urls_to_try.append((DEFAULT_CDP_URL, False))
 
 			# 从 DevToolsActivePort 文件读取 WebSocket URL
-			ws_url = self._read_devtools_active_port()
+			ws_url = self._read_devtools_active_port(self._logger)
 			if ws_url:
 				urls_to_try.append((ws_url, False))
 
@@ -808,19 +833,40 @@ class BrowserSession:
 			return None
 
 	@staticmethod
-	def _read_devtools_active_port() -> str | None:
-		"""Read Chrome's DevToolsActivePort file to get WS endpoint."""
+	def _read_devtools_active_port(logger: Any = None) -> str | None:
+		"""从 Chrome 的 DevToolsActivePort 文件读取 WebSocket 端点。
+
+		按 lstat 先判类型再读取（与 index_cache #1732、cdp_risk_lock #1686
+		同口径）：FIFO / 设备直接 open 会永久阻塞在打开阶段，且不在
+		request_control 检查点内、无法被 stop 打断；目录、悬空链接同样给不出
+		端口内容，非普通文件一律跳过、绝不尝试打开。
+
+		`exists()` 在 3.14 下会把权限等元数据错误吞成「文件不存在」；这里改用
+		lstat 预检后，权限 / 元数据错误与读取错误一样会记录到诊断通道再跳过
+		该候选，不再被 `except Exception: continue` 静默吞掉——本函数是 CDP
+		自动探测的一环，单候选失败可降级，不能让异常打断整条通道。
+		"""
 		for user_data_dir in _CHROME_USER_DATA_CANDIDATES:
 			port_file = user_data_dir / "DevToolsActivePort"
-			if port_file.exists():
-				try:
-					lines = port_file.read_text().strip().splitlines()
-					if len(lines) >= 2:
-						port = lines[0].strip()
-						ws_path = lines[1].strip()
-						return f"ws://127.0.0.1:{port}{ws_path}"
-				except Exception:
+			try:
+				mode = path_mode(port_file)
+				if mode is None or not stat.S_ISREG(mode):
 					continue
+				lines = port_file.read_text().strip().splitlines()
+			# 到这里已经确认是普通文件：剩下的只有权限 / 元数据 / 读取阶段
+			# 的 OSError。按「这个候选拿不到」跳过，但记录到诊断通道，
+			# 权限错误不再表现为无声的「没有端口文件」。
+			except OSError as exc:
+				if logger is not None:
+					try:
+						logger.debug(f"[boss] DevToolsActivePort 读取失败，跳过 {port_file}：{exc}")
+					except Exception:
+						pass
+				continue
+			if len(lines) >= 2:
+				port = lines[0].strip()
+				ws_path = lines[1].strip()
+				return f"ws://127.0.0.1:{port}{ws_path}"
 		return None
 
 	def _start_headless(self) -> None:
@@ -1467,12 +1513,14 @@ class _PageRiskResponseTracker:
 			url = str(response.get("url") or "")
 			mime = str(response.get("mimeType") or "").lower()
 			request_id = params.get("requestId")
-			if is_zhipin_url(url):
+			# 只有 HTTPS 的 BOSS 响应才是平台风险证据：302 明文降级的响应可能来自
+			# 中间人，不能进入风控分类或冷却反馈（与业务 fetch / 复用探测同口径）。
+			if is_secure_zhipin_url(url):
 				page_risk = platform_risk_page_response(url=url)
 				if page_risk is not None:
 					self._record_page_risk(urlsplit(url).path, page_risk)
 					return None
-			is_business_api = is_zhipin_url(url) and urlsplit(url).path.startswith("/wapi/")
+			is_business_api = is_secure_zhipin_url(url) and urlsplit(url).path.startswith("/wapi/")
 			if is_business_api and response.get("status") == 403:
 				# 不等 loadingFinished 或正文：403 可能没有可读取的响应体。
 				self.events.append(

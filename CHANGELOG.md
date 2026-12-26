@@ -4,14 +4,60 @@
 
 ## [Unreleased]
 
+## [4.2.18] - 2026-12-26
+
+[4.2.18 发行说明 / Release notes](docs/releases/4.2.18.md)
+
+### Added
+
+- 新增防御性模式文档层 (`docs/defensive-patterns/`)：把 postmortem 里已踩过的边界教训提炼为五条缺陷类别级评审规则（DP-001 外部进程三维有界、DP-002 总预算优先于单步预算、DP-003 平台证据校验最终地址与协议、DP-004 打开不可信路径前文件类型预检、DP-005 脱敏覆盖全部主机形态），每条按「规则 / 评审者如何判定 / 不覆盖什么 / 例外与批准人 / 正误示例」五段式编写，示例指向仓库真实实现。纯文档，无代码与契约变更。
+- 新增两个测试守卫：`postmortem/` 索引守卫（`tests/test_postmortem_index_guard.py`，校验索引覆盖每篇复盘、编号连续、模板元信息格式，补上此前「索引由人工维护、暂无脚本校验」的缺口）；测试跳过治理守卫（`tests/test_skip_governance.py` + `tests/skip-governance-baseline.json`，对 tests/ 下全部 `skip`/`skipif` 按平台/环境类别登记容量上限与复核期限，未归类新增、容量溢出、复核过期、死条目都会让 CI 红灯）。
+- 新增工具目录完备性守卫 `tests/test_tool_catalog_completeness.py`：tool-usage-metadata 双语文档表格点名的工具必须真实存在；两份 llms.txt 声明的信封版本必须与运行时 `SCHEMA_VERSION` 一致；native 内嵌 crawl 工具与三种工具格式导出（openai / anthropic / mcp-tools）及运行时 `TOOLS` 必须同名同序——新工具不可能静默缺席某个导出表面，文档拼写漂移与信封版本漂移直接红灯。纯测试改动，无生产代码变更。
+- 平台 HTTPS 地址校验现在拒绝包含 URL userinfo 的地址（包括空用户名），避免可信 BOSS 地址判断接受内嵌凭据。
+- External eval 总预算剩余不足 1 秒时现在直接记为 `deadline_exceeded`，不再给 runner 额外 1 秒超时，避免尾部越过总 deadline。
+
+## [4.2.17] - 2026-12-25
+
+[4.2.17 发行说明 / Release notes](docs/releases/4.2.17.md)
+
+### Fixed
+
+- `boss ai` 的 `@文件` 参数现在在整文件读入内存前先做字节预检（上限 1 MiB）：超限文件按 `INVALID_PARAM` 拒绝，错误信息给出实际大小与上限，避免误传大文件导致内存峰值、账单与超时失控；非 `@` 普通文本参数行为不变。
+
+## [4.2.16] - 2026-12-26
+
+[4.2.16 发行说明 / Release notes](docs/releases/4.2.16.md)
+
+### Added
+
+- External eval runner 现在有界执行：stdout 与 stderr 各限 1 MiB，超限即终止进程树并收口为 `contract_error`，不在成功路径静默截断；跨平台清理进程树，POSIX 对进程组发 `SIGKILL` 以回收仍继承输出管道的后代，Windows 用 `taskkill /T /F` 尽力清理并记录父进程先退出时可能残留孤立后代的已知限制；`text=False` 保留 `subprocess` 的 bytes 返回契约，`text=True` 按 UTF-8 解码。
+- External eval 现在有总预算 `--deadline`（默认 3600 秒，上限 11700 秒）：总预算优先于单场景 `--timeout`，剩余预算耗尽后未运行的场景直接记为 `deadline_exceeded` 并计入失败，不再启动 runner；`deadline_seconds=None` 表示不限总预算。
+- External eval runner 现在支持单场景有限重试 `--max-attempts`（默认 1 即不重试，上限 5）：只有 `timeout` 与执行层 `OSError` 这类瞬态失败会重试，`contract_error` 是确定性失败故只运行一次；每次重试前重新检查总预算，耗尽尝试后的诊断标注 `attempt N of M`。
+
+### Fixed
+
+- CDP 自动探测读取 `DevToolsActivePort` 前先按 lstat 判定类型：FIFO / 设备 / 目录 / 悬空链接等非普通文件一律跳过、不再尝试打开，避免 `open` 阶段永久阻塞且无法被 stop 打断；权限等元数据与读取错误改为记录到诊断通道后跳过该候选，不再被静默吞成「没有端口文件」。
+- 聊天页风控事件追踪现在只把 HTTPS 的 BOSS 响应当作平台证据：302 明文降级的 `/wapi/` 响应不再进入风控分类、403/429 判定与冷却反馈，避免明文中间人响应被误判为平台风险。
+- `ai local pull` 现在以有界方式运行 `ollama pull`：30 分钟超时后终止整棵进程树并返回结构化 `LOCAL_MODEL_PULL_FAILED`，stderr 仅保留尾部 4096 字节用于诊断；POSIX 用进程组 SIGKILL 回收后代，Windows 用 taskkill 尽力清理并记录已知残留限制。
+- 补充 external eval runner Windows 清理路径的 mock 测试：验证 `taskkill /PID /T /F` 调用参数与失败竞态下仍会 `process.kill()` 兜底；纯测试改动，无生产代码变更。
+
+## [4.2.15] - 2026-12-25
+
+[4.2.15 发行说明 / Release notes](docs/releases/4.2.15.md)
+
 ### Fixed
 
 - `doctor` 网络探测现在校验重定向后的最终地址；跨域或 HTTPS 降级响应不再被报告为 BOSS 网络可用。
 - 发布清单补齐 alpha 预发布标签 `vX.Y.ZaN`，与发布工作流和回执校验器的标签语法一致。
 - 输出脱敏现在覆盖带端口、RFC 6874 zone-id 及 IPv4 映射地址的 bracketed IPv6 URL userinfo，避免 IPv6 主机凭据漏出。
+- 发布回执与构建约束拒绝符号链接；增量门禁去重重复的发布测试项，避免读取仓库外文件与重复运行测试。
+- 浏览器 API 与复用登录态探测现在校验重定向后的最终 HTTPS BOSS 地址，避免外域或明文 JSON 被当作成功。
+- 输出脱敏现在覆盖 Unicode/IDNA 域名 URL userinfo，并保留 URL 路径中的 `@`。
+- External eval runner 的 timeout 现在限制为 1–900 秒，避免无效或无界的执行时长配置。
+- External eval runner API 与 CLI 共用同一默认 timeout 常量，避免默认时长漂移。
 
 - 贡献者名单自动更新 PR 标题改为符合项目规范的中文格式，并增加守卫测试。
-- 小红书推广文字和 Kami 内容源改为当前 4.2.14 口径，并标明旧渲染图需重建、复核后才能用于发布。
+- 小红书推广文字和 Kami 内容源改为当前 4.2.15 口径，并标明旧渲染图需重建、复核后才能用于发布。
 
 - 出口探测现在忽略非成功 HTTP 响应中的国家字段，避免错误页数据触发错误的地区不一致阻断。
 

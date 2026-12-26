@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import time as time_monotonic_module
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 EVAL_SCRIPT = ROOT / "evals" / "run_eval.py"
 SCENARIOS_PATH = ROOT / "evals" / "scenarios.json"
+time_monotonic = time_monotonic_module.monotonic
 README_PATH = ROOT / "evals" / "README.md"
 
 
@@ -1086,26 +1089,650 @@ def test_load_scenarios_rejects_invalid_untrusted_tool_output(tmp_path, mutation
 		module.load_scenarios(path)
 
 
-def test_default_runner_exchanges_utf8_regardless_of_locale(monkeypatch):
-	"""场景 JSON 含中文且 ensure_ascii=False；不能跟随系统区域编码（如 GBK）。"""
+def test_default_runner_decodes_utf8_bytes_to_text(monkeypatch):
+	"""有界执行返回字节；text=True 时按 UTF-8 解码，不跟随系统区域编码（如 GBK）。"""
 	module = load_eval_module()
 	seen = {}
 
-	class Completed:
-		returncode = 0
-		stdout = "{}"
-		stderr = ""
+	def fake_bounded_run(command, cwd, input_bytes, timeout, limit):
+		seen["command"] = command
+		seen["input"] = input_bytes
+		seen["limit"] = limit
+		# 场景 JSON 含中文；有界层只搬运字节，解码交给 _default_run_command。
+		return 0, "中文输出".encode("utf-8"), " stderr\t".encode("utf-8")
 
-	def fake_subprocess_run(command, **kwargs):
-		seen.update(kwargs)
-		return Completed()
-
-	monkeypatch.setattr(module.subprocess, "run", fake_subprocess_run)
+	monkeypatch.setattr(module, "_bounded_run", fake_bounded_run)
 
 	result = module._default_run_command(
 		["runner"], cwd=ROOT, input="{}", capture_output=True, text=True, timeout=5, check=False
 	)
 
-	assert seen["encoding"] == "utf-8"
-	assert seen["text"] is True
-	assert result == module.CommandResult(returncode=0, stdout="{}", stderr="")
+	assert seen["input"] == "{}".encode("utf-8")
+	assert seen["limit"] == module.MAX_EXTERNAL_RUNNER_OUTPUT_BYTES
+	assert result == module.CommandResult(returncode=0, stdout="中文输出", stderr=" stderr\t")
+
+
+def test_default_runner_text_false_returns_bytes(monkeypatch):
+	"""保留 subprocess 的 bytes 契约：text=False 时不解码，返回原始字节。"""
+	module = load_eval_module()
+
+	def fake_bounded_run(command, cwd, input_bytes, timeout, limit):
+		return 0, b'{"ok": true}', b"warn\xff"
+
+	monkeypatch.setattr(module, "_bounded_run", fake_bounded_run)
+
+	result = module._default_run_command(
+		["runner"], cwd=ROOT, input="{}", capture_output=True, text=False, timeout=5, check=False
+	)
+
+	assert result == module.CommandResult(returncode=0, stdout=b'{"ok": true}', stderr=b"warn\xff")
+
+
+def test_default_runner_bytes_input_is_passed_through(monkeypatch):
+	"""bytes 输入原样交给有界层，不做二次编码。"""
+	module = load_eval_module()
+	seen = {}
+
+	def fake_bounded_run(command, cwd, input_bytes, timeout, limit):
+		seen["input"] = input_bytes
+		return 0, b"", b""
+
+	monkeypatch.setattr(module, "_bounded_run", fake_bounded_run)
+
+	module._default_run_command(
+		["runner"], cwd=ROOT, input=b"\x00\x01", capture_output=True, text=False, timeout=5, check=False
+	)
+
+	assert seen["input"] == b"\x00\x01"
+
+
+def test_default_runner_check_raises_on_nonzero(monkeypatch):
+	"""check=True 且非零退出码时抛 CalledProcessError。"""
+	module = load_eval_module()
+
+	monkeypatch.setattr(module, "_bounded_run", lambda *a, **k: (3, b"out", b"err"))
+
+	with pytest.raises(module.subprocess.CalledProcessError) as raised:
+		module._default_run_command(
+			["runner"], cwd=ROOT, input="", capture_output=True, text=True, timeout=5, check=True
+		)
+
+	assert raised.value.returncode == 3
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 901, True, 1.5, "120"])
+def test_external_runner_timeout_is_bounded(timeout, tmp_path):
+	module = load_eval_module()
+	with pytest.raises(ValueError, match="external runner timeout"):
+		module.run_external_eval([], runner_cmd=["runner"], results_dir=tmp_path, timeout_seconds=timeout)
+
+
+@pytest.mark.parametrize("timeout", ["abc", "-1", "0", "901"])
+def test_external_runner_cli_rejects_invalid_timeout(capsys, timeout):
+	module = load_eval_module()
+	with pytest.raises(SystemExit) as raised:
+		module.main(["--mode", "external", "--runner-cmd", "runner", "--timeout", timeout])
+	assert raised.value.code == 2
+	assert "external runner timeout" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("timeout", [1, 900])
+def test_external_runner_accepts_timeout_bounds(tmp_path, timeout):
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	seen = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		seen.append(timeout)
+		return module.CommandResult(returncode=0, stdout=json.dumps(_fixture_payload(input)[1]), stderr="")
+
+	module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		timeout_seconds=timeout,
+	)
+	assert seen == [timeout]
+
+
+def test_external_runner_uses_default_timeout_constant(tmp_path):
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	seen = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		seen.append(timeout)
+		return module.CommandResult(returncode=0, stdout="{}", stderr="")
+
+	module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+	)
+
+	assert seen == [module.DEFAULT_EXTERNAL_RUNNER_TIMEOUT_SECONDS]
+
+
+@pytest.mark.parametrize("deadline", [0, -1, 46801, True, 1.5, "120"])
+def test_external_runner_deadline_is_bounded(deadline, tmp_path):
+	module = load_eval_module()
+	with pytest.raises(ValueError, match="external eval deadline"):
+		module.run_external_eval(
+			[], runner_cmd=["runner"], results_dir=tmp_path, deadline_seconds=deadline
+		)
+
+
+@pytest.mark.parametrize("deadline", ["abc", "-1", "0", "46801"])
+def test_external_runner_cli_rejects_invalid_deadline(capsys, deadline):
+	module = load_eval_module()
+	with pytest.raises(SystemExit) as raised:
+		module.main(["--mode", "external", "--runner-cmd", "runner", "--deadline", deadline])
+	assert raised.value.code == 2
+	assert "external eval deadline" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("deadline", [1, 13 * 900])
+def test_external_runner_accepts_deadline_bounds(tmp_path, deadline, monkeypatch):
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	seen = []
+	monkeypatch.setattr(module.time, "monotonic", lambda: 0.0)
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		seen.append(timeout)
+		return module.CommandResult(returncode=0, stdout=json.dumps(_fixture_payload(input)[1]), stderr="")
+
+	module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		deadline_seconds=deadline,
+	)
+	assert seen == [min(deadline, 120)]
+
+
+def test_external_runner_default_deadline_does_not_tighten_scenario_timeout(tmp_path):
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	seen = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		seen.append(timeout)
+		return module.CommandResult(returncode=0, stdout="{}", stderr="")
+
+	module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+	)
+
+	# 默认场景 timeout 120 秒小于默认总预算 3600 秒，不触发裁剪。
+	assert seen == [module.DEFAULT_EXTERNAL_RUNNER_TIMEOUT_SECONDS]
+
+
+def test_external_eval_deadline_marks_remaining_scenarios_and_clamps_timeout(tmp_path, monkeypatch):
+	"""总预算耗尽后剩余场景记为 deadline_exceeded，且末场景 timeout 被剩余预算裁剪。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:3]
+	clock = {"now": 0.0}
+	seen = []
+
+	monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		seen.append(timeout)
+		clock["now"] += 600.0
+		return module.CommandResult(returncode=0, stdout="{}", stderr="")
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		timeout_seconds=900,
+		deadline_seconds=600,
+	)
+
+	# 第一个场景拿到 min(900, 600) = 600 秒；跑满 600 秒后预算耗尽，
+	# 剩余场景全部 deadline_exceeded，不再启动 runner。
+	assert seen == [600]
+	assert report["summary"]["passed"] == 0
+	assert report["summary"]["total"] == 3
+	statuses = [item["with_mcp"]["status"] for item in report["scenarios"]]
+	assert statuses[0] == "contract_error"
+	assert statuses[1] == statuses[2] == "deadline_exceeded"
+	for item in report["scenarios"][1:]:
+		assert "eval deadline of 600s exhausted" in item["with_mcp"]["failures"][0]
+		assert item["baseline"]["status"] == "not_evaluated"
+
+
+def test_external_eval_deadline_rejects_subsecond_remaining_budget(tmp_path, monkeypatch):
+	"""总预算剩余不足一秒时不启动 runner，避免保守 timeout 越过 deadline。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	clock = iter([0.0, 9.5])
+	calls = []
+
+	monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		calls.append(timeout)
+		return module.CommandResult(returncode=0, stdout="{}", stderr="")
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		deadline_seconds=10,
+	)
+
+	assert calls == []
+	assert report["scenarios"][0]["with_mcp"]["status"] == "deadline_exceeded"
+
+
+def test_external_eval_without_deadline_keeps_full_scenario_timeout(tmp_path, monkeypatch):
+	"""deadline_seconds=None 表示不限总预算，每个场景仍拿到完整 timeout。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:2]
+	clock = {"now": 0.0}
+	seen = []
+
+	monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		seen.append(timeout)
+		clock["now"] += 9999.0
+		return module.CommandResult(returncode=0, stdout="{}", stderr="")
+
+	module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		timeout_seconds=900,
+		deadline_seconds=None,
+	)
+	assert seen == [900, 900]
+
+
+def test_default_runner_enforces_stdout_limit(tmp_path):
+	"""stdout 超过单流上限时终止进程并抛 RunnerOutputLimitError，不静默截断。"""
+	module = load_eval_module()
+
+	with pytest.raises(module.RunnerOutputLimitError) as raised:
+		module._default_run_command(
+			["python3", "-c", "import sys; sys.stdout.write('x' * 4000000)"],
+			cwd=tmp_path,
+			input="",
+			capture_output=True,
+			text=True,
+			timeout=10,
+			check=False,
+		)
+
+	assert raised.value.stream == "stdout"
+	assert raised.value.limit == module.MAX_EXTERNAL_RUNNER_OUTPUT_BYTES
+
+
+def test_default_runner_enforces_stderr_limit(tmp_path):
+	"""stderr 超过单流上限同样收口为 RunnerOutputLimitError。"""
+	module = load_eval_module()
+
+	with pytest.raises(module.RunnerOutputLimitError) as raised:
+		module._default_run_command(
+			["python3", "-c", "import sys; sys.stderr.write('y' * 4000000)"],
+			cwd=tmp_path,
+			input="",
+			capture_output=True,
+			text=True,
+			timeout=10,
+			check=False,
+		)
+
+	assert raised.value.stream == "stderr"
+
+
+def test_default_runner_limit_does_not_truncate_success(tmp_path):
+	"""未超限的正常输出原样返回，不被截断。"""
+	module = load_eval_module()
+
+	result = module._default_run_command(
+		["python3", "-c", "import sys; sys.stdout.write('ok' * 1000)"],
+		cwd=tmp_path,
+		input="",
+		capture_output=True,
+		text=True,
+		timeout=10,
+		check=False,
+	)
+
+	assert result.returncode == 0
+	assert result.stdout == "ok" * 1000
+	assert result.stderr == ""
+
+
+def test_default_runner_timeout_terminates_and_raises(tmp_path):
+	"""runner 超过 timeout 时被终止并抛 TimeoutExpired。"""
+	module = load_eval_module()
+
+	with pytest.raises(module.subprocess.TimeoutExpired):
+		module._default_run_command(
+			["python3", "-c", "import time; time.sleep(30)"],
+			cwd=tmp_path,
+			input="",
+			capture_output=True,
+			text=True,
+			timeout=1,
+			check=False,
+		)
+
+
+def test_default_runner_passes_input_to_stdin(tmp_path):
+	"""stdin 输入被传给 runner，runner 可回显解析后的输入。"""
+	module = load_eval_module()
+
+	result = module._default_run_command(
+		["python3", "-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"],
+		cwd=tmp_path,
+		input="hello",
+		capture_output=True,
+		text=True,
+		timeout=10,
+		check=False,
+	)
+
+	assert result.stdout == "HELLO"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 进程组清理语义")
+def test_default_runner_reclaims_descendant_holding_pipe_after_parent_exit(tmp_path):
+	"""父进程退出但后代继承并持有输出管道时，仍终止进程组回收后代、关闭管道。
+
+	后代留在父进程的进程组内（普通 fork，不 setsid），继承父进程的 stdout 管道 fd；
+	父进程立即退出。修复前 communicate/read 会因后代持有管道阻塞到后代退出（~3s）；
+	修复后对进程组 SIGKILL，回收后代、关闭管道，应在远小于 3s 内返回。
+	"""
+	module = load_eval_module()
+	script_path = tmp_path / "orphan.py"
+	script_path.write_text(
+		"import os, sys, time\n"
+		"child = os.fork()\n"
+		"if child == 0:\n"
+		"    time.sleep(3)\n"
+		"    os._exit(0)\n"
+		"sys.exit(0)\n",
+		encoding="utf-8",
+	)
+	start = time_monotonic()
+	result = module._default_run_command(
+		["python3", str(script_path)],
+		cwd=tmp_path,
+		input="",
+		capture_output=True,
+		text=True,
+		timeout=10,
+		check=False,
+	)
+	elapsed = time_monotonic() - start
+
+	assert result.returncode == 0
+	assert elapsed < 2.5
+
+
+def test_windows_terminate_calls_taskkill_with_correct_args(monkeypatch):
+	"""Windows 分支用 taskkill /T /F 递归强杀并二次 process.kill，参数与超时正确。
+
+macOS 无法真实执行 Windows syscall，用 mock 在 CI 验证调用路径：taskkill 参数、
+check=False、timeout=10、DEVNULL 重定向，以及随后的 process.kill() 二次保障。
+"""
+	module = load_eval_module()
+	monkeypatch.setattr(module.os, "name", "nt")
+	calls: list[tuple[list, dict]] = []
+
+	def fake_run(cmd, **kwargs):
+		calls.append((cmd, kwargs))
+		return Mock(returncode=0)
+
+	monkeypatch.setattr(module.subprocess, "run", fake_run)
+	process = Mock()
+	process.pid = 4321
+
+	module._terminate_process_tree(process)
+
+	assert len(calls) == 1
+	cmd, kwargs = calls[0]
+	assert cmd == ["taskkill", "/PID", "4321", "/T", "/F"]
+	assert kwargs["stdin"] is module.subprocess.DEVNULL
+	assert kwargs["stdout"] is module.subprocess.DEVNULL
+	assert kwargs["stderr"] is module.subprocess.DEVNULL
+	assert kwargs["timeout"] == 10
+	assert kwargs["check"] is False
+	process.kill.assert_called_once_with()
+
+
+@pytest.mark.parametrize("error", [OSError("boom"), subprocess.TimeoutExpired("taskkill", 10)])
+def test_windows_terminate_ignores_taskkill_failure(monkeypatch, error):
+	"""taskkill 抛 OSError 或 SubprocessError 时仍二次 process.kill，异常不外泄。"""
+	module = load_eval_module()
+	monkeypatch.setattr(module.os, "name", "nt")
+
+	def fake_run(cmd, **kwargs):
+		raise error
+
+	monkeypatch.setattr(module.subprocess, "run", fake_run)
+	process = Mock()
+	process.pid = 8765
+
+	module._terminate_process_tree(process)
+
+	process.kill.assert_called_once_with()
+
+
+@pytest.mark.parametrize("max_attempts", [0, -1, 6, True, 1.5, "2"])
+def test_external_runner_max_attempts_is_bounded(max_attempts, tmp_path):
+	module = load_eval_module()
+	with pytest.raises(ValueError, match="external runner attempts"):
+		module.run_external_eval(
+			[], runner_cmd=["runner"], results_dir=tmp_path, max_attempts=max_attempts
+		)
+
+
+@pytest.mark.parametrize("value", ["abc", "-1", "0", "6"])
+def test_external_runner_cli_rejects_invalid_max_attempts(capsys, value):
+	module = load_eval_module()
+	with pytest.raises(SystemExit) as raised:
+		module.main(["--mode", "external", "--runner-cmd", "runner", "--max-attempts", value])
+	assert raised.value.code == 2
+	assert "external runner attempts" in capsys.readouterr().err
+
+
+def test_external_runner_default_max_attempts_does_not_retry(tmp_path):
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	calls = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		calls.append(timeout)
+		raise module.subprocess.TimeoutExpired("runner", timeout)
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+	)
+
+	# 默认不重试：只调用一次，且报告不带尝试次数标注。
+	assert len(calls) == 1
+	assert report["scenarios"][0]["with_mcp"]["status"] == "timeout"
+	assert "attempt" not in report["scenarios"][0]["with_mcp"]["failures"][0]
+
+
+def test_external_eval_retries_timeout_then_succeeds(tmp_path):
+	"""timeout 属于瞬态失败：第二次尝试成功即判定通过。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	attempts = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		attempts.append(timeout)
+		if len(attempts) == 1:
+			raise module.subprocess.TimeoutExpired("runner", timeout)
+		return module.CommandResult(returncode=0, stdout=json.dumps(_fixture_payload(input)[1]), stderr="")
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		max_attempts=2,
+	)
+
+	assert len(attempts) == 2
+	assert report["summary"]["passed"] == 1
+
+
+def test_external_eval_reports_attempt_count_when_retries_exhausted(tmp_path):
+	"""重试耗尽后仍收口为 timeout，并在 failures 里标注尝试次数。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	attempts = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		attempts.append(timeout)
+		raise module.subprocess.TimeoutExpired("runner", timeout)
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		max_attempts=2,
+	)
+
+	assert len(attempts) == 2
+	assert report["scenarios"][0]["with_mcp"]["status"] == "timeout"
+	assert "attempt 2 of 2" in report["scenarios"][0]["with_mcp"]["failures"][0]
+
+
+def test_external_eval_does_not_retry_contract_error(tmp_path):
+	"""输出超限是确定性失败：不重试，只调用一次。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	calls = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		calls.append(timeout)
+		raise module.RunnerOutputLimitError("stdout", 1024)
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		max_attempts=3,
+	)
+
+	assert len(calls) == 1
+	assert report["scenarios"][0]["with_mcp"]["status"] == "contract_error"
+
+
+def test_external_eval_does_not_retry_oserror_contract_boundary(tmp_path):
+	"""非法 UTF-8 属于契约失败：不重试，只调用一次。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	calls = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		calls.append(timeout)
+		raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		max_attempts=3,
+	)
+
+	assert len(calls) == 1
+	assert report["scenarios"][0]["with_mcp"]["status"] == "contract_error"
+
+
+def test_external_eval_retries_oserror_and_reports_runner_error(tmp_path):
+	"""OSError 属于瞬态失败：重试耗尽后收口为 runner_error 并标注尝试次数。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	calls = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		calls.append(timeout)
+		raise OSError("spawn failed")
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		max_attempts=2,
+	)
+
+	assert len(calls) == 2
+	assert report["scenarios"][0]["with_mcp"]["status"] == "runner_error"
+	assert "attempt 2 of 2" in report["scenarios"][0]["with_mcp"]["failures"][0]
+
+
+def test_external_eval_stops_retrying_when_deadline_exhausted(tmp_path, monkeypatch):
+	"""剩余预算耗尽时不再重试，直接按 deadline_exceeded 收口。"""
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	clock = {"now": 0.0}
+	attempts = []
+
+	monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		attempts.append(timeout)
+		clock["now"] += 600.0
+		raise module.subprocess.TimeoutExpired("runner", timeout)
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		timeout_seconds=900,
+		deadline_seconds=600,
+		max_attempts=3,
+	)
+
+	# 第一次尝试跑满预算后，重试前的预算检查即中止，不再消耗后续尝试。
+	assert len(attempts) == 1
+	assert report["scenarios"][0]["with_mcp"]["status"] == "deadline_exceeded"
+
+
+@pytest.mark.parametrize("max_attempts", [1, 5])
+def test_external_runner_accepts_max_attempts_bounds(tmp_path, max_attempts):
+	module = load_eval_module()
+	scenarios = module.load_scenarios(SCENARIOS_PATH)[:1]
+	calls = []
+
+	def fake_run(command, cwd, input, capture_output, text, timeout, check):
+		calls.append(timeout)
+		return module.CommandResult(returncode=0, stdout=json.dumps(_fixture_payload(input)[1]), stderr="")
+
+	report = module.run_external_eval(
+		scenarios,
+		runner_cmd=["runner"],
+		results_dir=tmp_path,
+		run_command=fake_run,
+		max_attempts=max_attempts,
+	)
+
+	assert len(calls) == 1
+	assert report["summary"]["passed"] == 1

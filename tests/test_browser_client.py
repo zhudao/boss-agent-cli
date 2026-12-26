@@ -1,8 +1,12 @@
 from unittest.mock import patch, MagicMock
 
+import errno
 import json
+import os
 import shutil
 import subprocess
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -90,6 +94,70 @@ def test_read_devtools_active_port_found(tmp_path):
 	with patch("boss_agent_cli.api.browser_client._CHROME_USER_DATA_CANDIDATES", [tmp_path]):
 		ws = BrowserSession._read_devtools_active_port()
 		assert ws == "ws://127.0.0.1:9222/devtools/browser/test-id"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 不提供 os.mkfifo")
+def test_read_devtools_active_port_fifo_is_skipped_without_blocking(tmp_path):
+	"""FIFO 会在 open 阶段永久阻塞，必须在读取前按类型跳过。"""
+	port_file = tmp_path / "DevToolsActivePort"
+	os.mkfifo(port_file)
+	with patch("boss_agent_cli.api.browser_client._CHROME_USER_DATA_CANDIDATES", [tmp_path]):
+		result: list = []
+
+		def read_with_deadline() -> None:
+			result.append(BrowserSession._read_devtools_active_port())
+
+		thread = threading.Thread(target=read_with_deadline, daemon=True)
+		thread.start()
+		thread.join(timeout=10)
+		assert not thread.is_alive(), "FIFO 候选被读取并阻塞，未按非普通文件跳过"
+	assert result == [None]
+	assert port_file.exists()
+
+
+def test_read_devtools_active_port_directory_is_skipped(tmp_path):
+	port_dir = tmp_path / "DevToolsActivePort"
+	port_dir.mkdir()
+	with patch("boss_agent_cli.api.browser_client._CHROME_USER_DATA_CANDIDATES", [tmp_path]):
+		assert BrowserSession._read_devtools_active_port() is None
+
+
+def test_read_devtools_active_port_metadata_error_is_logged_and_skipped(tmp_path):
+	"""lstat 权限错误不再被吞成「文件不存在」：跳过但必须留可诊断输出。"""
+	port_file = tmp_path / "DevToolsActivePort"
+	port_file.write_text("9222\n/devtools/browser/test-id\n")
+	real_lstat = Path.lstat
+
+	def lstat_fails(self, *args, **kwargs):
+		if self == port_file:
+			raise PermissionError(errno.EACCES, "Permission denied", str(self))
+		return real_lstat(self, *args, **kwargs)
+
+	logger = MagicMock()
+	with patch("boss_agent_cli.api.browser_client._CHROME_USER_DATA_CANDIDATES", [tmp_path]):
+		with patch("pathlib.Path.lstat", lstat_fails):
+			assert BrowserSession._read_devtools_active_port(logger) is None
+	logger.debug.assert_called_once()
+	assert "DevToolsActivePort 读取失败" in logger.debug.call_args[0][0]
+
+
+def test_read_devtools_active_port_read_error_is_logged_and_skipped(tmp_path):
+	"""读取阶段权限错误按「候选拿不到」跳过，但诊断通道留痕而非静默。"""
+	port_file = tmp_path / "DevToolsActivePort"
+	port_file.write_text("9222\n/devtools/browser/test-id\n")
+	real_read_text = Path.read_text
+
+	def read_text_fails(self, *args, **kwargs):
+		if self == port_file:
+			raise PermissionError(errno.EACCES, "Permission denied", str(self))
+		return real_read_text(self, *args, **kwargs)
+
+	logger = MagicMock()
+	with patch("boss_agent_cli.api.browser_client._CHROME_USER_DATA_CANDIDATES", [tmp_path]):
+		with patch("pathlib.Path.read_text", read_text_fails):
+			assert BrowserSession._read_devtools_active_port(logger) is None
+	logger.debug.assert_called_once()
+	assert "DevToolsActivePort 读取失败" in logger.debug.call_args[0][0]
 
 
 def test_close_cdp_mode_reused_context_not_closed():
@@ -719,6 +787,67 @@ def test_fetch_script_marks_non_json_body(tmp_path, body, content_type):
 	response = json.loads(result.stdout)
 	assert response["__cli_unparsed_response__"] is True
 	assert response["code"] == -1
+
+
+@pytest.mark.parametrize("final_url", ["http://www.zhipin.com/wapi/test", "https://evil.example/wapi/test"])
+def test_fetch_script_marks_unsafe_final_url(tmp_path, final_url):
+	"""重定向到明文或外域时保留安全页元数据并拒绝普通 JSON。"""
+	node = shutil.which("node")
+	if node is None:
+		pytest.skip("此离线 JavaScript 回归需要 Node")
+	probe = f"""
+globalThis.fetch = async () => ({{
+	status: 200, url: {json.dumps(final_url)},
+	headers: {{get: () => 'application/json'}},
+	text: async () => '{{"code":0,"zpData":{{}}}}'
+}});
+const response = await ({_FETCH_SCRIPT})({{method:'GET', url:'/test', timeoutMs:100}});
+process.stdout.write(JSON.stringify(response));
+"""
+	path = tmp_path / "unsafe-final-url.mjs"
+	path.write_text(probe, encoding="utf-8")
+	result = subprocess.run([node, str(path)], capture_output=True, text=True, timeout=30, check=True)
+	response = json.loads(result.stdout)
+	assert response["__cli_unsafe_final_url__"] is True
+	assert response["__cli_security_response__"]["url"] == final_url
+
+
+def test_fetch_script_preserves_security_metadata_on_unsafe_final_url(tmp_path):
+	node = shutil.which("node")
+	if node is None:
+		pytest.skip("此离线 JavaScript 回归需要 Node")
+	final_url = "https://evil.example/security.html"
+	probe = f"""
+globalThis.fetch = async () => ({{
+	status: 200, url: {json.dumps(final_url)},
+	headers: {{get: () => 'text/html'}},
+	text: async () => '<html><title>安全验证</title></html>'
+}});
+const response = await ({_FETCH_SCRIPT})({{method:'GET', url:'/test', timeoutMs:100}});
+process.stdout.write(JSON.stringify(response));
+"""
+	path = tmp_path / "unsafe-security-final-url.mjs"
+	path.write_text(probe, encoding="utf-8")
+	result = subprocess.run([node, str(path)], capture_output=True, text=True, timeout=30, check=True)
+	response = json.loads(result.stdout)
+	assert response["__cli_unsafe_final_url__"] is True
+	assert response["__cli_security_response__"]["title"] == "安全验证"
+
+
+@pytest.mark.parametrize("method,expected_code", [("GET", "NETWORK_ERROR"), ("POST", "ACTION_UNCONFIRMED")])
+def test_request_unsafe_final_url_keeps_write_uncertainty(method, expected_code):
+	page = MagicMock()
+	page.url = HOME_URL
+	page.evaluate.return_value = {
+		"code": -1,
+		"__cli_unsafe_final_url__": True,
+		"__cli_security_response__": {"url": "https://evil.example/wapi/test", "content_type": "application/json"},
+	}
+	session = _started_cdp_session_with_page(page)
+	path = "/wapi/zpgeek/job/detail.json" if method == "GET" else "/wapi/zpgeek/friend/add.json"
+	response = session.request(method, f"https://www.zhipin.com{path}")
+	assert response["__cli_error_code__"] == expected_code
+	assert response["__cli_error_details__"]["replay_safe"] is (method == "GET")
 
 
 def test_is_context_destroyed_error_matches_navigation_races():
