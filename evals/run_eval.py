@@ -212,7 +212,19 @@ def _run_scenario_with_attempts(
 				timeout=scenario_timeout,
 				check=False,
 			)
+			if deadline_seconds is not None and time.monotonic() - started >= deadline_seconds:
+				return _external_error_result(
+					scenario,
+					"deadline_exceeded",
+					f"eval deadline of {deadline_seconds}s exhausted after scenario {position + 1} of {total}",
+				)
 		except subprocess.TimeoutExpired:
+			if deadline_seconds is not None and time.monotonic() - started >= deadline_seconds:
+				return _external_error_result(
+					scenario,
+					"deadline_exceeded",
+					f"eval deadline of {deadline_seconds}s exhausted after scenario {position + 1} of {total}",
+				)
 			if attempt < max_attempts:
 				continue
 			return _external_error_result(
@@ -380,17 +392,21 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 	]
 	writer_thread = threading.Thread(target=write_input, daemon=True)
 
-	for thread in reader_threads:
-		thread.start()
-	writer_thread.start()
-
+	started_threads = []
 	timed_out = False
 	try:
+		try:
+			for thread in reader_threads:
+				thread.start()
+				started_threads.append(thread)
+			writer_thread.start()
+			started_threads.append(writer_thread)
+		except RuntimeError as error:
+			raise OSError("could not start runner I/O threads") from error
 		process.wait(timeout=timeout)
 	except subprocess.TimeoutExpired:
 		timed_out = True
-
-	try:
+	finally:
 		# 父进程可能已退出但后代仍继承输出管道；终止整棵树以关闭管道并回收后代。
 		_terminate_process_tree(process)
 		try:
@@ -398,19 +414,9 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 		except OSError:
 			pass
 
-		writer_thread.join(timeout=_DRAIN_GRACE_SECONDS)
-		for thread in reader_threads:
+		for thread in started_threads:
 			thread.join(timeout=_DRAIN_GRACE_SECONDS)
 
-		if limit_exceeded.is_set():
-			raise RunnerOutputLimitError(exceeded_stream[0], limit)
-		if timed_out:
-			raise subprocess.TimeoutExpired(command, timeout)
-
-		returncode = process.returncode
-		stdout = b"".join(stdout_chunks)
-		stderr = b"".join(stderr_chunks)
-	finally:
 		for pipe in (process.stdin, process.stdout, process.stderr):
 			try:
 				if pipe is not None:
@@ -418,6 +424,13 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 			except OSError:
 				pass
 
+	if limit_exceeded.is_set():
+		raise RunnerOutputLimitError(exceeded_stream[0], limit)
+	if timed_out:
+		raise subprocess.TimeoutExpired(command, timeout)
+	returncode = process.returncode
+	stdout = b"".join(stdout_chunks)
+	stderr = b"".join(stderr_chunks)
 	return returncode, stdout, stderr
 
 
