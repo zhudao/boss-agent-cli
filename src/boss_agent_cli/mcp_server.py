@@ -298,6 +298,17 @@ def _annotated_tools() -> list[Tool]:
 #: （Issue #2414、#2454）。守卫测试保证 schema 默认 dry_run=true 的工具都登记在案。
 _DRY_RUN_DEFAULT_TOOL_NAMES = frozenset({"boss_agent_run", "boss_agent_train"})
 
+#: CLI 在认证、平台请求与本地预约之前检查 ``--yes``（更早的停止 / 参数 / 重复
+#: 记录守卫同样不会派发写入），且仅严格 ``yes=true`` 才会追加该参数
+#: （``mcp_args._build_args``）。未批准时即使子进程中断、超时或输出不可解析，
+#: 平台写入也不可能发生；静态注解仍保持写工具（``readOnlyHint=false``）。
+_CONFIRMATION_REQUIRED_WRITE_TOOLS = frozenset({
+	"boss_hr_greet",
+	"boss_hr_collect",
+	"boss_hr_location",
+	"boss_hr_accept_resume",
+})
+
 _WRITE_INTERRUPT_RECOVERY = "检查本地 checkpoint 与平台实际结果，再显式恢复；未确认的写操作不要直接重试"
 _READ_INTERRUPT_RECOVERY = "只读命令已中断，不产生平台写入；如仍需结果，可按原参数重新调用"
 #: ``hr resume`` 没有本地 checkpoint 可核对，且 ``boss_view_geek`` 声明
@@ -358,6 +369,10 @@ _LOCAL_RESUME_EDIT_INTERRUPT_RECOVERY = (
 _LOCAL_CONFIG_INTERRUPT_RECOVERY = (
 	"配置写入已中断；本地配置可能已部分更新。先运行 boss_config list 核对当前值，再决定是否重试；不产生平台写入"
 )
+_LOCAL_CLEAN_INTERRUPT_RECOVERY = (
+	"本地清理已中断；本地缓存、数据库或文件可能已部分清理，也可能尚未执行。"
+	"先运行 boss clean --dry-run 核对当前状态，再决定是否重试；不产生平台写入"
+)
 #: 候选池 / 预设 / watch / crawl 导入只写本地 SQLite，没有平台写入也没有
 #: checkpoint：按通用写文案把 Agent 引向「平台实际结果」等于让它核对不存在的
 #: 现场（Issue #3382，与 #2975 同族）。
@@ -370,13 +385,18 @@ _LOCAL_PRESET_INTERRUPT_RECOVERY = (
 _LOCAL_WATCH_INTERRUPT_RECOVERY = (
 	"watch 写入已中断；本机 watch 可能已写入。先运行 boss_watch_list 核对，再决定是否重试；不产生平台写入"
 )
+_LOCAL_WATCH_RUN_INTERRUPT_RECOVERY = (
+	"watch 运行已中断；平台侧只读，本机 watch 已见记录与详情缓存可能已部分更新。"
+	"先运行 boss_stats 核对本机 watch 命中，再核对同目录缓存，确认后再决定是否重试；不产生平台写入"
+)
 _LOCAL_CRAWL_IMPORT_INTERRUPT_RECOVERY = (
 	"候选池导入已中断；本机条目可能已部分写入。先运行 boss_shortlist_list 核对，再决定是否重试；不产生平台写入"
 )
 #: agent stop 只写本地 stop 闩锁，review approve/reject 只改本机复核队列与
 #: pending-actions；同样没有平台现场可核对（Issue #3386）。
 _LOCAL_AGENT_STOP_INTERRUPT_RECOVERY = (
-	"停止请求已写入本机闩锁；不产生平台写入。先运行 boss_agent_stats 核对停止状态，再决定是否重试"
+	"停止请求可能已写入本机停止闩锁，也可能尚未写入（本地状态未确认）；不产生平台写入。"
+	"先运行 boss_agent_stats 核对停止状态，再决定是否重试"
 )
 _LOCAL_AGENT_REVIEW_INTERRUPT_RECOVERY = (
 	"复核状态已中断；本机复核队列可能已更新。先运行 boss_agent_review 或 boss_agent_pending 核对，再决定是否重试；不产生平台写入"
@@ -392,12 +412,16 @@ _LOCAL_OUTPUT_INTERRUPT_RECOVERY = (
 def _write_interrupt_recovery(args: tuple[str, ...]) -> str:
 	if args and args[0] == "config":
 		return _LOCAL_CONFIG_INTERRUPT_RECOVERY
+	if args and args[0] == "clean":
+		return _LOCAL_CLEAN_INTERRUPT_RECOVERY
 	if args[:2] in {("shortlist", "add"), ("shortlist", "annotate"), ("shortlist", "remove")}:
 		return _LOCAL_SHORTLIST_INTERRUPT_RECOVERY
 	if args[:2] in {("preset", "add"), ("preset", "remove")}:
 		return _LOCAL_PRESET_INTERRUPT_RECOVERY
 	if args[:2] in {("watch", "add"), ("watch", "remove")}:
 		return _LOCAL_WATCH_INTERRUPT_RECOVERY
+	if args[:2] == ("watch", "run"):
+		return _LOCAL_WATCH_RUN_INTERRUPT_RECOVERY
 	if args[:2] == ("crawl", "shortlist"):
 		return _LOCAL_CRAWL_IMPORT_INTERRUPT_RECOVERY
 	if args[:2] == ("hr", "download-resume"):
@@ -504,6 +528,11 @@ def _tool_may_write(tool_name: str, arguments: dict[str, Any] | None = None) -> 
 		return False
 	if tool_name in _DRY_RUN_DEFAULT_TOOL_NAMES and "dry_run" not in arguments:
 		# schema 默认 dry_run=true：省略键与显式 true 的 argv 完全相同。
+		return False
+	if tool_name in _CONFIRMATION_REQUIRED_WRITE_TOOLS and arguments.get("yes") is not True:
+		# 未获批准的确认门调用会返回 CONFIRMATION_REQUIRED（或被更早的停止 / 参数 /
+		# 重复记录守卫拦下），不会登录、请求平台或写本地预约；只有严格 yes=true
+		# 才可能派发写操作。
 		return False
 	if tool_name == "boss_batch_greet":
 		# limit=0：CLI 在收集候选之前判断上限，只做一次搜索、不发出任何招呼

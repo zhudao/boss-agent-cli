@@ -385,6 +385,24 @@ def test_contributing_documents_current_schema_version():
 	assert not mismatches, "贡献指南的信封版本已漂移：\n" + "\n".join(mismatches)
 
 
+def test_promotion_article_uses_complete_seven_key_envelope():
+	"""推广长文的 JSON 示例必须保持完整七键信封，避免文案退化为缩水子集。"""
+	from boss_agent_cli.services.operation_identity import ENVELOPE_KEYS, SCHEMA_VERSION
+
+	content = _read("docs/marketing/promotion-article.md")
+	blocks = re.findall(r"^```json[ \t]*\n(.*?)^```[ \t]*$", content, re.M | re.S)
+	envelopes = []
+	for block in blocks:
+		parsed = json.loads(block)
+		if isinstance(parsed, dict) and set(parsed) & ENVELOPE_KEYS:
+			envelopes.append(parsed)
+
+	assert envelopes, "推广长文应包含 JSON 信封示例"
+	for envelope in envelopes:
+		assert set(envelope) == ENVELOPE_KEYS, "推广长文 JSON 示例必须恰好包含七键信封"
+		assert envelope["schema_version"] == SCHEMA_VERSION, "推广长文信封版本已漂移"
+
+
 def test_command_references_document_hr_jobs_detail():
 	"""中英文命令表都必须在 hr jobs 命令单元中列出 detail。"""
 	pattern = re.compile(r"^\|\s*(`boss hr jobs[^|]+?)\s*\|", re.MULTILINE)
@@ -828,3 +846,18 @@ def test_docs_capability_counts_match_runtime_source():
 					)
 
 	assert not mismatches, "对外文档的能力计数已漂移：\n" + "\n".join(mismatches)
+
+
+def test_public_test_scale_claims_stay_current():
+	"""README 与推广包不得宣传低于当前实测规模的离线测试数量。"""
+	expected = {
+		"README.md": "1.4 万",
+		"README.en.md": "14,000+",
+		"docs/marketing/promotion-pack.md": "14,000+",
+	}
+	for path, claim in expected.items():
+		content = _read(path)
+		assert claim in content, f"{path} 的离线测试规模口径未更新为 {claim}"
+		for stale in ("12,000+", "13,000+", "1.3 万"):
+			assert stale not in content, f"{path} 仍包含过期的离线测试规模 {stale}"
+	assert _read("docs/README.en.md").count("[Defensive patterns](defensive-patterns/README.md)") == 1

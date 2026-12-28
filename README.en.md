@@ -42,7 +42,16 @@ Install the CLI with [uv](https://docs.astral.sh/uv/getting-started/installation
 uv tool install boss-agent-cli
 ```
 
-Try these two commands offline. Neither needs an account or a browser.
+After installation, view the list of supported cities offline. No sign-in or browser is required.
+
+```bash
+boss cities
+boss --json cities
+```
+
+In an interactive terminal, the first command shows a table. The second returns JSON. Look for 杭州 (Hangzhou) in `data.cities`. An MCP host can call `boss_cities` with `{}` to get the same list.
+
+Before connecting an agent, you can also check the command catalog and default platform offline.
 
 ```bash
 boss schema --format native
@@ -224,7 +233,7 @@ CLI (Click)
 **Invariants**: stdout is JSON-only · stderr holds logs · `exit 0/1` (optional `--exit-codes sysexits` for semantic codes) · errors carry `code/recoverable/recovery_action` · `boss schema` is the authoritative capability source.
 **Two audiences, one envelope**: `hints.next_actions` holds follow-up commands for the Agent to run; `hints.operator_actions` holds natural-language guidance for the human operator (scan a QR code, adjust filters in the browser — anything done away from the terminal). TTY renders only the latter, to stderr; an Agent should relay it to the operator.
 **Command or wizard**: single-shot, stateless capability calls go through top-level commands; anything needing cross-step state, resumability, or handing guidance to a human goes through `boss wizard` (goals listed under `wizard_catalog` in `boss schema`).
-**Stack**: Python ≥ 3.11 · Click · httpx · patchright / CDP (login, export, and declared browser adapters) · cryptography · sqlite3 (WAL) · pytest (13,000+ offline cases).
+**Stack**: Python ≥ 3.11 · Click · httpx · patchright / CDP (login, export, and declared browser adapters) · cryptography · sqlite3 (WAL) · pytest (14,000+ offline cases).
 
 ## 🔌 Local Storage
 

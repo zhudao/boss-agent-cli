@@ -60,7 +60,13 @@ def test_display_and_schema_also_hit_contract() -> None:
 def test_readme_change_selects_docs_guard() -> None:
 	"""改 README / docs / llms.txt -> 文档守卫测试 + git diff --check。"""
 	module = _load_module()
-	for path in ("README.md", "docs/getting-started.md", "llms.txt", "CONTRIBUTING.md"):
+	for path in (
+		"README.md",
+		"docs/getting-started.md",
+		"llms.txt",
+		"CONTRIBUTING.md",
+		".github/PULL_REQUEST_TEMPLATE.md",
+	):
 		hits = module.match_rules([path])
 		assert "docs" in hits, path
 	labels = _selected_labels(module, ["README.md"])
@@ -83,13 +89,18 @@ def test_command_change_selects_smoke_and_tests() -> None:
 
 
 def test_mcp_files_add_extra_tests() -> None:
-	"""命令面改动含 mcp_tools.py -> 追加 MCP 协议测试。"""
+	"""命令面改动含 MCP 实现或 wrapper -> 追加 MCP 协议测试。"""
 	module = _load_module()
-	labels = _selected_labels(module, ["src/boss_agent_cli/mcp_tools.py"])
-	joined = " ".join(labels)
-	assert "test_mcp_server_protocol.py" in joined
-	assert "test_mcp_handler_registration.py" in joined
-	assert "smoke_p0.py" in joined
+	for path in (
+		"src/boss_agent_cli/mcp_tools.py",
+		"src/boss_agent_cli/mcp_server.py",
+		"mcp-server/server.py",
+	):
+		labels = _selected_labels(module, [path])
+		joined = " ".join(labels)
+		assert "test_mcp_server_protocol.py" in joined, path
+		assert "test_mcp_handler_registration.py" in joined, path
+		assert "smoke_p0.py" in joined, path
 
 
 def test_release_change_selects_release_tests_and_receipt_tags() -> None:
@@ -100,6 +111,9 @@ def test_release_change_selects_release_tests_and_receipt_tags() -> None:
 		"release-receipts/v1.0.0.toml",
 		"scripts/verify_release.py",
 		"scripts/check_receipt_tags.py",
+		"scripts/build_accepted_dist.sh",
+		"scripts/release_receipt.py",
+		"scripts/_release_probe.py",
 	):
 		hits = module.match_rules([path])
 		assert "release" in hits, path
@@ -107,6 +121,8 @@ def test_release_change_selects_release_tests_and_receipt_tags() -> None:
 	joined = " ".join(labels)
 	assert "test_workflow_receipt_gate.py" in joined
 	assert "check_receipt_tags.py" in joined
+	labels = _selected_labels(module, ["scripts/build_accepted_dist.sh"])
+	assert "tests/test_release_receipt.py" in " ".join(labels)
 
 
 def test_workflow_only_change_selects_release_tests_without_receipt_tags() -> None:
@@ -231,6 +247,39 @@ def test_main_no_changes_returns_zero(tmp_path: Path, capsys) -> None:
 	assert module.main(["--repo", str(tmp_path), "--base", ""]) == 0
 	out = capsys.readouterr().out
 	assert "无改动面" in out
+
+
+def test_main_invalid_base_returns_error(tmp_path: Path, capsys) -> None:
+	"""无效 base ref 不能被误判为无改动而返回 0。"""
+	module = _load_module()
+	repo = _repo(tmp_path)
+	assert module.main(["--repo", str(repo), "--base", "no-such-ref"]) == 2
+	out = capsys.readouterr()
+	assert "无效的 base ref" in out.err
+
+
+def test_gitdiff_check_covers_staged_changes(tmp_path: Path) -> None:
+	"""git diff --check 必须同时检查暂存区，避免已暂存尾随空格漏检。"""
+	module = _load_module()
+	repo = _repo(tmp_path)
+	(tmp_path / "README.md").write_text("trailing space \n", encoding="utf-8")
+	_git(repo, "add", "README.md")
+	check = module.Check(label="git diff --check", kind="gitdiff")
+	ok, _out, _err = module.run_check(check, repo, None)
+	assert not ok
+
+
+def test_gitdiff_check_covers_committed_changes_relative_to_base(tmp_path: Path) -> None:
+	"""指定 base 时，git diff --check 必须覆盖相对基线已提交的空白问题。"""
+	module = _load_module()
+	repo = _repo(tmp_path)
+	base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+	(tmp_path / "README.md").write_text("trailing space \n", encoding="utf-8")
+	_git(repo, "add", "README.md")
+	_git(repo, "commit", "-q", "-m", "add trailing whitespace")
+	check = module.Check(label="git diff --check", kind="gitdiff")
+	ok, _out, _err = module.run_check(check, repo, base)
+	assert not ok
 
 
 def test_main_list_only_runs_nothing(tmp_path: Path, capsys, monkeypatch) -> None:

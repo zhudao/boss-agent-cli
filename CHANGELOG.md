@@ -6,14 +6,47 @@
 
 ### Fixed
 
-- External eval runner 即使成功返回但已越过总 deadline，现在也会收口为 `deadline_exceeded`，避免单个场景完成后报告超出整轮预算的成功结果。
-- CDP 登录态扫描在 Cookie 读取失败或数据畸形时现在立即停止，不再回退到其他账号 context 或未验证的第一个 context；Playwright 连接会在失败路径释放。
-- External eval runner 在 `TimeoutExpired` 清理阶段越过总 deadline 时现在收口为 `deadline_exceeded`。
+- 贡献者 SVG 生成器在头像响应缺少 `Content-Type` 时按空类型处理并拒绝渲染，不再回退为 `image/png` 绕过头像 MIME 白名单。
+- 通用 PII 脱敏现在覆盖 POSIX / Windows 路径段中的邮箱地址；`Logger` 的所有级别统一在脱敏后剥离 ESC / OSC / CSI 等终端控制字符，防止路径或外部字段泄漏并注入 stderr。
+- 贡献者 SVG 生成器转义登录名、显示名与主页链接，并仅允许 PNG / JPEG / WebP / GIF 头像 data URI，避免恶意 GitHub 资料或响应头注入标记与脚本。
+- 增量检查覆盖发布构建、回执与安装探针脚本；`--base` 无效时返回非零并给出可读错误，`git diff --check` 同时检查暂存区与相对基线的已提交改动。
+- 定向预约清理（`--pending-claims` / `--pending-recruiter-greet` / `--pending-recruiter-location`）现在只处理指定预约，不再顺带删除搜索缓存、索引缓存、过期聊天快照与导出文件，并拒绝与 `--all` / `--privacy` / `--risk-lock` / 显式 `--days` 混用。
+- `WorkflowRunner` 在断点写失败叠加时保留原始错误中的 `sent` / `applied` / `greeted` / `request_sent` / `recorded` / `collected` 严格类型证据，避免 `LOCAL_STATE_WRITE_FAILED` 丢失已确认成功、未发出或结果未知的区分依据。
+- `hr location` 发送响应出现内嵌 5xx、限流（HTTP 429 / 业务码 9）、顶层 `status` / `status_code` 非 2xx 或无法确认的非零业务码 `code` 时保留本地 pending 预约并返回不可重试的 `LOCATION_RESULT_UNKNOWN`，引导用 `hr chatmsg <friend_id>` 核对而不自动重发；只有明确非零业务码且状态明确正常（缺失或 2xx）时才释放预约。
+- 机器 ID 查询（macOS `ioreg` / Windows `reg query`）改为有时长、输出字节与进程树回收三重上限；超时、超限或启动失败时安全回退到主机名指纹，不再阻塞登录态读取或全量缓冲外部输出。
+- 清理风控锁时先校验解析后的目录边界：`cache` 或祖先目录指向当前数据目录之外时保留外部锁，避免误删其他数据目录的阻断状态。
+- `ai local pull` 在 stderr 排空线程启动失败时会终止已启动的 `ollama pull` 进程、关闭管道并返回结构化 `LOCAL_MODEL_PULL_FAILED`。
 
-### Added
+### Changed
 
-- Skip governance 现在识别 pytest 别名、`from pytest import skip/importorskip`、marker 别名及 `importorskip`，并将 139 条跳过按五类基线治理。
-- Endpoint matching 增加 query/fragment 规范化、method 大小写以及 host/path/method 不匹配的 fail-closed 回归测试。
+- 扩展高危工具 usage 元数据至 14 个工具：为 `boss_hr_location`、`boss_clean`、`boss_agent_run`、`boss_resume_delete`、`boss_hr_accept_resume` 与 `boss_hr_request_resume` 补充选择边界、操作者批准/演练要求及结果未知时的核对路径。
+- 中英文 README 增加无需登录的城市列表示例，展示终端、JSON 与 MCP 三种入口如何读取同一份数据。
+- `clean --all` 会删除防重记录并可能造成重复招呼或发送的风险，已在命令帮助、schema、MCP 工具描述与中英文文档中明确披露。
+- 英文贡献指南的检查矩阵补齐 MCP 服务端文件，MCP 中英文 README 的 Ruff 检查范围与仓库质量基线保持一致。
+- 发布工作流的五个 job 都设置了 `timeout-minutes`（`preflight` 30 分钟，其余发布与分发任务各 15 分钟），避免异常挂起长期占用 runner 或卡住发版。
+
+### Fixed
+
+- `scripts/verify_release.py` 的命令超时清理现在会捕获进程组终止与 Windows `taskkill` 的失败竞态，并为清理阶段的 `communicate()` 与进程回收设置固定宽限，避免后代持有输出管道时再次挂死或丢失 `VerificationError`。
+- `boss_clean`、`boss_watch_run` 与 `boss_agent_stop` 的 MCP 中断恢复文案现在只指向对应的本机状态；`boss_agent_stop` 无输出时不再断言停止闩锁已写入。
+- 搜索详情筛选命中平台风控或请求停止异常时不再等待同批已阻塞的在途请求，立即停止调度并快速返回；正常路径仍等待全部详情完成。
+- 未批准的 `boss_hr_greet` / `boss_hr_collect` / `boss_hr_location` / `boss_hr_accept_resume` MCP 调用在超时、取消或输出不可解析时不再误报 `outcome_unknown=true` / `replay_safe=false`：CLI 确认门保证不会派发平台写入，动态判定按参数识别未批准状态，静态 `readOnlyHint` 仍为 `false`。
+
+## [4.2.21] - 2026-12-27
+
+[4.2.21 发行说明 / Release notes](docs/releases/4.2.21.md)
+
+### Fixed
+
+- 外部评测的 I/O 线程启动失败时，评测器会终止子进程、等待已启动的线程退出并关闭管道。
+- 源码包中的历史评测样例改用仓库相对路径，避免携带生成报告时的本机目录。
+- 缓存过期和锁竞争测试改用可控时钟与事件同步，减少慢机器上的偶发失败。
+
+### Changed
+
+- Star History 工作流分开生成和发布图表。第三方生成脚本只接收星标时间数据，写回仓库前会校验两个 SVG 文件。
+- 浏览器指南区分限流与账号、环境风险，明确独立使用 ego lite 的范围以及写入结果未知时的处理方式。
+- 英文文档索引增加防御性模式入口。推广清单改为投稿前逐项核验发布渠道。
 
 ## [4.2.20] - 2026-12-27
 
@@ -35,6 +68,7 @@
 
 ### Fixed
 
+- 外部评测即使成功返回，只要已用尽整轮时间预算，结果就记为 `deadline_exceeded`。
 - Hook 异常日志现在统一经过 `redact_sensitive_text` 脱敏，覆盖 hook 名称与异常文本中的 token、cookie 等敏感字段；`SyncHook` 仍会吞并记录异常，`BailHook` 的返回与错误传播行为保持不变。
 
 ## [4.2.18] - 2026-12-26

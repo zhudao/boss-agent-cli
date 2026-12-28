@@ -97,7 +97,7 @@ RULES: tuple[Rule, ...] = (
 	),
 	Rule(
 		name="command",
-		matched="src/boss_agent_cli/commands/, src/boss_agent_cli/register.py, src/boss_agent_cli/mcp_tools.py, src/boss_agent_cli/mcp_args.py",
+		matched="src/boss_agent_cli/commands/, src/boss_agent_cli/register.py, src/boss_agent_cli/mcp_tools.py, src/boss_agent_cli/mcp_args.py, src/boss_agent_cli/mcp_server.py, mcp-server/server.py",
 		facets=("命令面",),
 		smoke=True,
 		tests=(
@@ -112,7 +112,7 @@ RULES: tuple[Rule, ...] = (
 	),
 	Rule(
 		name="docs",
-		matched="README*, CONTRIBUTING*, docs/, llms.txt",
+		matched="README*, CONTRIBUTING*, docs/, llms.txt, .github/PULL_REQUEST_TEMPLATE.md",
 		facets=("文档",),
 		tests=(
 			"tests/test_agent_docs.py",
@@ -122,7 +122,11 @@ RULES: tuple[Rule, ...] = (
 	),
 	Rule(
 		name="release",
-		matched=".github/workflows/, release-receipts/*.toml, scripts/verify_release.py, scripts/check_receipt_tags.py",
+		matched=(
+			".github/workflows/, release-receipts/*.toml, scripts/verify_release.py, "
+			"scripts/check_receipt_tags.py, scripts/build_accepted_dist.sh, "
+			"scripts/release_receipt.py, scripts/_release_probe.py"
+		),
 		facets=("发布 / CI",),
 		tests=(
 			"tests/test_workflow_receipt_gate.py",
@@ -231,11 +235,14 @@ def select_checks(hits: dict[str, RuleHit]) -> Selected:
 			)
 		# 命令面改动里若含 MCP 相关文件，追加 MCP 测试。
 		if rule.name == "command" and any(
-			path.endswith(("register.py", "mcp_tools.py", "mcp_args.py")) for path in hit.files
+			path.endswith(
+				("register.py", "mcp_tools.py", "mcp_args.py", "mcp_server.py", "mcp-server/server.py")
+			)
+			for path in hit.files
 		):
 			selected.add(
 				_pytest_check(rule.mcp_extra_tests),
-				f"命令面暴露到 MCP（{' '.join(p for p in hit.files if p.endswith(('register.py', 'mcp_tools.py', 'mcp_args.py')))}）",
+				f"命令面暴露到 MCP（{' '.join(p for p in hit.files if p.endswith(('register.py', 'mcp_tools.py', 'mcp_args.py', 'mcp_server.py', 'mcp-server/server.py')))}）",
 			)
 		if rule.tests:
 			for test in rule.tests:
@@ -258,6 +265,9 @@ def changed_files(repo: Path, base: str | None, include_untracked: bool = True) 
 	"""
 	paths: set[str] = set()
 	if base:
+		base_commit = _git_output(repo, ("rev-parse", "--verify", f"{base}^{{commit}}"))
+		if base_commit is None:
+			raise ValueError(f"无效的 base ref：{base}")
 		# merge-base 结果带尾部换行，必须 strip：否则 ``git diff --name-only "<sha>\n"``
 		# 会 rc=128（fatal: ambiguous argument），循环随即退化到三点 diff，而三点 diff
 		# 只比较提交、忽略工作区未提交改动，导致「已保存未提交」的改动被漏检（Issue #3589 根因 B）。
@@ -378,14 +388,31 @@ def run_check(check: Check, repo: Path, base: str | None) -> tuple[bool, str, st
 			check=False,
 		)
 	elif check.kind == "gitdiff":
-		proc = subprocess.run(
-			("git", "diff", "--check"),
-			cwd=repo,
-			env=env,
-			text=True,
-			stdout=subprocess.PIPE,
-			stderr=subprocess.PIPE,
-			check=False,
+		commands = [("git", "diff", "--check"), ("git", "diff", "--cached", "--check")]
+		if base:
+			merge_base = _git_output(repo, ("merge-base", base, "HEAD"))
+			spec = merge_base.strip() if merge_base and merge_base.strip() else base
+			commands.append(("git", "diff", "--check", spec))
+		outputs: list[str] = []
+		errors: list[str] = []
+		returncodes: list[int] = []
+		for command in commands:
+			proc = subprocess.run(
+				command,
+				cwd=repo,
+				env=env,
+				text=True,
+				stdout=subprocess.PIPE,
+				stderr=subprocess.PIPE,
+				check=False,
+			)
+			returncodes.append(proc.returncode)
+			outputs.append(proc.stdout)
+			errors.append(proc.stderr)
+		return (
+			all(returncode == 0 for returncode in returncodes),
+			"".join(outputs),
+			"".join(errors),
 		)
 	elif check.kind == "receipt":
 		# 回执 tag 校验：check_receipt_tags.py 的 --changed-files 契约是「一个文件、每行一个路径」，
@@ -455,7 +482,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 	args = build_parser().parse_args(argv)
 	repo = Path(args.repo) if args.repo else ROOT
 	base = args.base or None
-	changed = changed_files(repo, base)
+	try:
+		changed = changed_files(repo, base)
+	except ValueError as error:
+		print(str(error), file=sys.stderr)
+		return 2
 	if not changed:
 		print(f"无改动面（base={base or 'worktree'}），不执行任何检查。")
 		return 0

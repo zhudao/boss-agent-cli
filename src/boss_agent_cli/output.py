@@ -178,9 +178,11 @@ def _redact_cli_secret_arguments(text: str) -> str:
 #: ``package@1.2.3`` / ``node@v18.0.0``（版本号点段以数字或非字母 TLD 结尾）
 #: 和 ``bundle@2x.png``（``@2x`` 视网膜资源，标签以数字开头）。``git@github.com``
 #: 这类 VCS 远端账号不是个人邮箱，保留原样；同形态的个人邮箱仍会遮蔽。
-#: 边界排除 ``/`` / ``@`` / 邮箱字符，避免从路径或更长 token 中间截一段。
+#: 边界排除 ``@`` / 邮箱字符，允许多段路径（``/`` 或 ``\``）后的邮箱命中；
+#: 路径分隔符本身不进入匹配，遮蔽后仍保留原路径结构。普通 URL 路径由更早
+#: 的 URL 脱敏与下面测试矩阵的误报样例守住，避免把 ``/@me`` 等路径段当邮箱。
 _EMAIL_ADDRESS = re.compile(
-	r"(?<![A-Za-z0-9._%+\-@/])"
+	r"(?<![A-Za-z0-9._%+\-@])"
 	r"[A-Za-z0-9._%+\-]+"
 	r"@"
 	r"(?:[A-Za-z][A-Za-z0-9\-]{0,62}\.)+"
@@ -667,8 +669,8 @@ def envelope_error(
 		recovery_action = spec.get("recovery_action")
 	# 登记表声明 ``replay_safe: false`` 的码表示「禁止自动重发」，Agent 必须能从
 	# ``error.details`` 读到与文案一致的判定，而不是只看到 ``sent: null``（Issue #988）。
-	# ``outcome_unknown`` 只在本码确实「结果未知」时补齐：``LOCAL_STATE_WRITE_FAILED``
-	# 的平台结果已确认，只是本地记账失败。调用方给出的更精确值优先。
+	# ``outcome_unknown`` 只在登记表明确声明结果未知时补齐；``LOCAL_STATE_WRITE_FAILED``
+	# 覆盖已确认成功、已证明未发出与结果未知三类路径，精确值由具体调用方给出并优先。
 	implied: dict[str, Any] = {}
 	if spec.get("replay_safe") is False:
 		implied = {"replay_safe": False}
@@ -824,11 +826,11 @@ class Logger:
 		if _LEVEL_ORDER.get(level, 0) >= self._threshold:
 			import datetime
 			ts = datetime.datetime.now().strftime("%H:%M:%S")
-			# message 已经过 Logger 的脱敏边界：token/cookie/secret 等键值对会被
-			# redact_sensitive_text 替换成 [REDACTED]，stderr 日志里不会出现凭据原值。
-			# 薪资、个人资料等私有数据不要拼进日志（Issue #1394）；GitHub 默认设置
-			# 不消费 `# codeql[...]` 内联抑制，这类告警一律回到源头修数据流。
-			print(f"[{level.upper()} {ts}] {redact_sensitive_text(message)}", file=sys.stderr)
+			# message 经过脱敏与控制字符清洗的统一边界：token/cookie/secret 等
+			# 键值对替换为 [REDACTED]，平台字段里的 ESC/OSC/CSI 也从 stderr 剥离，
+			# 防止日志改写终端标题、清屏或伪造链接。薪资等私有数据不要拼进日志
+			# （Issue #1394）；GitHub 默认设置不消费 `# codeql[...]` 内联抑制。
+			print(f"[{level.upper()} {ts}] {strip_control(redact_sensitive_text(message))}", file=sys.stderr)
 
 	def debug(self, message: str) -> None:
 		self._log("debug", message)

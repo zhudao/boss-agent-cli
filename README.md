@@ -42,7 +42,16 @@ boss-agent-cli 把职位发现、福利筛选、本地简历与 AI、投递沟�
 uv tool install boss-agent-cli
 ```
 
-安装后可离线运行以下两条命令，无需登录或浏览器。
+安装后，先离线查看支持的求职城市，无需登录或打开浏览器。
+
+```bash
+boss cities
+boss --json cities
+```
+
+在交互终端里，第一条命令显示城市表。第二条返回 JSON，试着在 `data.cities` 里找到「杭州」。已接入 MCP 的宿主可用空参数 `{}` 调用 `boss_cities`，获取同一份列表。
+
+接入 Agent 前，还可以离线检查命令目录和默认平台。
 
 ```bash
 boss schema --format native
@@ -224,7 +233,7 @@ CLI (Click)
 **不变量**：stdout 仅 JSON 信封 · stderr 仅日志 · `exit 0/1`（可选 `--exit-codes sysexits` 语义化退出码） · 错误含 `code/recoverable/recovery_action` · `boss schema` 为能力真源。
 **双受众提示**：`hints.next_actions` 是给 Agent 执行的后继命令，`hints.operator_actions` 是给真人操作者的自然语言指引（扫码、在浏览器里调整条件等需要离开终端完成的动作）；TTY 下只渲染后者到 stderr，Agent 应把它转述给操作者。
 **命令还是 wizard**：单次、无状态的能力调用走顶层命令；需要跨步骤状态、可恢复、或中途要把指引递给真人的走 `boss wizard`（goal 取值见 `boss schema` 的 `wizard_catalog`）。
-**选型**：Python ≥ 3.11 · Click · httpx · patchright / CDP（登录、导出与声明的浏览器 adapter）· cryptography（Fernet）· sqlite3（WAL）· pytest（1.3 万项离线用例）。
+**选型**：Python ≥ 3.11 · Click · httpx · patchright / CDP（登录、导出与声明的浏览器 adapter）· cryptography（Fernet）· sqlite3（WAL）· pytest（1.4 万项离线用例）。
 
 ## 🔌 本地存储
 
