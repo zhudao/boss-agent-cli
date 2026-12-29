@@ -1,8 +1,8 @@
 # Awesome List Submissions
 
-> **Historical snapshot (2026-08-27):** the submission records below began as a 2026-08-27 snapshot. Their copy has been refreshed to the current facts and must be re-checked before submitting anywhere.
+> **Historical snapshot (2026-08-27; last reviewed 2026-12-29):** the submission records retain older history, while the copy has been checked against current facts. Re-check the copy and each release channel before submitting anywhere.
 >
-> As of 2026-12-27, `boss schema` lists 39 top-level commands, 16 first-level recruiter subcommands, and 92 MCP tools. Look up the [latest stable release](https://github.com/can4hou6joeng4/boss-agent-cli/releases/latest) and verify the same version on each channel before submitting.
+> As of 2026-12-29, `boss schema` lists 39 top-level commands, 16 first-level recruiter subcommands, and 92 MCP tools. Look up the [latest stable release](https://github.com/can4hou6joeng4/boss-agent-cli/releases/latest) and verify the same version on each channel before submitting.
 
 这里汇总开源目录投稿模板和历史记录。投稿前重新运行 `boss schema`，并按[最新稳定版](https://github.com/can4hou6joeng4/boss-agent-cli/releases/latest)逐项核对发布渠道。
 
@@ -48,11 +48,11 @@
 - [boss-agent-cli](https://github.com/can4hou6joeng4/boss-agent-cli) - Let your AI agent organize a job search on BOSS Zhipin. 39 top-level CLI commands + 16 recruiter subcommands + 92 MCP tools covering search, detail, local shortlist, interview prep, AI resume coaching, and recruiter workflows with command-specific write triggers and confirmations.
 ```
 
-## 投稿前 Checklist（2026-08-27 快照；2026-12-27 复核，提交前按当前 README / PyPI / GHCR / MCP Registry / `boss schema` 再核）
+## 投稿前 Checklist（2026-08-27 快照，2026-12-29 最近复核；提交前按当前 README / PyPI / GHCR / MCP Registry / `boss schema` 再核）
 
 - [x] README 双语（中文 + 英文）
 - [x] MIT License
-- [ ] 核对发布提交的 CI 结果（pytest / ruff / mypy / CodeQL）。
+- [ ] 核对发布提交的 CI 结果（pytest / ruff / mypy、CodeQL / GitGuardian 外部状态）。
 - [ ] 确认 GitHub Release 已公开，wheel 和 sdist 都可下载。
 - [ ] 从 [PyPI](https://pypi.org/project/boss-agent-cli/) 全新安装并确认 `boss --version`。
 - [ ] 核对 GHCR 版本镜像可匿名拉取，摘要与稳定版 `latest` 一致。
@@ -88,9 +88,9 @@
 3. "`boss ai interview-prep` — 把 JD 扔进 AI，秒出 10 道模拟面试题"
 4. "你只负责描述期望，AI Agent 负责搜索、筛选、整理候选岗位；风险写操作按命令要求显式触发 / 确认，结果未知不会自动重放"
 5. "MIT License，本地加密存储且无遥测；平台与 AI 请求由用户命令触发"
-6. "CI 质量门禁、92 个 MCP 工具、下游 Python 嵌入零学习成本"
+6. "CI 质量门禁、92 个 MCP 工具、提供类型化 Python SDK，方便下游嵌入"
 
-## 实际投稿记录 & 渠道约束（2026-12-27 更新）
+## 实际投稿记录 & 渠道约束（2026-12-29 更新）
 
 | 列表 | 日期 | PR/Issue | 状态 | 接续动作 |
 |------|------|---------|------|---------|

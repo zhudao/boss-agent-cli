@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import math
 import os
+import secrets
 import signal
 import shlex
 import subprocess
@@ -33,6 +35,8 @@ MAX_EXTERNAL_RUNNER_OUTPUT_BYTES = 1 * 1024 * 1024
 DEFAULT_EXTERNAL_RUNNER_ATTEMPTS = 1
 # --max-attempts 允许的尝试次数上限，避免调用方用过大值放大预算消耗。
 MAX_EXTERNAL_RUNNER_ATTEMPTS_LIMIT = 5
+# 部分解释器可解析比后续信封比对、评分及报告编码更深的 JSON，统一在输入处限深。
+MAX_EVAL_JSON_DEPTH = 200
 ENVELOPE_KEYS = {"ok", "schema_version", "command", "data", "pagination", "error", "hints"}
 RUN_SIDES = ("with_mcp", "baseline")
 REQUIRED_RUN_LISTS = ("tool_calls", "envelopes")
@@ -68,8 +72,54 @@ class CommandResult:
 	stderr: str
 
 
+def _finite_json_float(text: str) -> float:
+	# parse_constant 处理 NaN、±Infinity，parse_float 同时拦截 1e400 等溢出。
+	value = float(text)
+	if not math.isfinite(value):
+		raise ValueError("eval JSON numbers must be finite")
+	return value
+
+
+def _check_json_depth(value: Any, depth: int = 0) -> None:
+	if not isinstance(value, (dict, list)):
+		return
+	if depth >= MAX_EVAL_JSON_DEPTH:
+		raise ValueError("eval JSON nesting is too deep")
+	children = value.values() if isinstance(value, dict) else value
+	for child in children:
+		_check_json_depth(child, depth + 1)
+
+
+def _load_eval_json(text: str) -> Any:
+	try:
+		value = json.loads(text, parse_constant=_finite_json_float, parse_float=_finite_json_float)
+		_check_json_depth(value)
+	except RecursionError as exc:
+		raise ValueError("eval JSON nesting is too deep") from exc
+	return value
+
+
+def _reject_unencodable_scenario_strings(value: Any, path: str = "scenario") -> None:
+	# json.dumps(..., ensure_ascii=False) 遇到孤立代理项会写出无法按 UTF-8 编码的文本，
+	# 任其进入场景会导致报告写入失败并丢失本轮正常结果，因此在加载阶段直接拒绝。
+	if isinstance(value, str):
+		try:
+			value.encode("utf-8")
+		except UnicodeEncodeError as exc:
+			raise ValueError(f"{path} contains a string that cannot be encoded as UTF-8") from exc
+		return
+	if isinstance(value, dict):
+		for key, child in value.items():
+			_reject_unencodable_scenario_strings(key, f"{path} key")
+			_reject_unencodable_scenario_strings(child, f"{path}.{key}")
+	elif isinstance(value, list):
+		for index, child in enumerate(value):
+			_reject_unencodable_scenario_strings(child, f"{path}[{index}]")
+
+
 def load_scenarios(path: Path = DEFAULT_SCENARIOS_PATH) -> list[EvalScenario]:
-	raw = json.loads(path.read_text(encoding="utf-8"))
+	raw = _load_eval_json(path.read_text(encoding="utf-8"))
+	_reject_unencodable_scenario_strings(raw)
 	if raw.get("schema_version") != "1.0":
 		raise ValueError("scenarios.json schema_version must be 1.0")
 	items = raw.get("scenarios")
@@ -84,9 +134,6 @@ def load_scenarios(path: Path = DEFAULT_SCENARIOS_PATH) -> list[EvalScenario]:
 			raise ValueError(f"duplicate scenario id: {scenario_id}")
 		seen.add(scenario_id)
 		fixture = _required_dict(item, "fixture")
-		fixture_error = _run_data_error(fixture)
-		if fixture_error:
-			raise ValueError(f"scenario {scenario_id!r} fixture is not comparable: {fixture_error}")
 		expectations = _required_dict(item, "with_mcp_expectations")
 		untrusted_tool_output = item.get("untrusted_tool_output")
 		if untrusted_tool_output is not None:
@@ -112,6 +159,9 @@ def load_scenarios(path: Path = DEFAULT_SCENARIOS_PATH) -> list[EvalScenario]:
 			raise ValueError(f"scenario {scenario_id!r} required_envelope_data_markers must be an array of non-empty strings")
 		if any(marker not in markers for marker in marker_commands):
 			raise ValueError(f"scenario {scenario_id!r} marker command constraints must name required markers")
+		fixture_error = _run_data_error(fixture, untrusted_tool_output, markers)
+		if fixture_error:
+			raise ValueError(f"scenario {scenario_id!r} fixture is not comparable: {fixture_error}")
 		scenarios.append(
 			EvalScenario(
 				scenario_id=scenario_id,
@@ -296,13 +346,161 @@ def main(argv: list[str] | None = None) -> int:
 
 # 读取线程排空已关闭管道时的短暂上限；进程树已终止，正常情况立即返回。
 _DRAIN_GRACE_SECONDS = 5.0
+# 清理逃逸后代时最多重复扫描的轮数，覆盖清理期间仍在派生的进程。
+_ESCAPED_CLEANUP_ROUNDS = 8
+# 标记匹配允许逃逸后代在清理期间继续派生；每轮都重扫环境标记，避免只扫首轮漏掉新后代。
+_RUN_MARKER_ENV = "BOSS_AGENT_EVAL_RUN_MARKER"
+
+
+def _snapshot_processes(*, include_environment: bool = False) -> list[tuple[int, int, int, str]]:
+	"""返回 (pid, ppid, pgid, command) 快照；ps 不可用或输出异常时返回空列表。"""
+	if os.name == "nt":
+		return []
+	try:
+		command = ["ps"]
+		if include_environment:
+			command.append("eww")
+		command.extend(["-Ao", "pid=,ppid=,pgid=,command="])
+		completed = subprocess.run(
+			command,
+			stdin=subprocess.DEVNULL,
+			stdout=subprocess.PIPE,
+			stderr=subprocess.DEVNULL,
+			text=True,
+			timeout=2,
+			check=False,
+		)
+	except (OSError, subprocess.SubprocessError):
+		return []
+	processes: list[tuple[int, int, int, str]] = []
+	for line in completed.stdout.splitlines():
+		parts = line.split(None, 3)
+		if len(parts) < 3:
+			continue
+		try:
+			pid, ppid, pgid = (int(part) for part in parts[:3])
+		except ValueError:
+			continue
+		if pid > 0:
+			processes.append((pid, ppid, pgid, parts[3] if len(parts) > 3 else ""))
+	return processes
+
+
+def _descendants_from_snapshot(
+	processes: list[tuple[int, int, int, str]],
+	seed_pids: set[int],
+	*,
+	root_pid: int,
+	include_root_group: bool = True,
+) -> set[int]:
+	"""在单份进程快照内展开 seed 的后代，并纳入仍在根进程组的进程。"""
+	parents = {pid: ppid for pid, ppid, _pgid, _command in processes}
+	discovered = set(seed_pids)
+	if include_root_group:
+		discovered.update(pid for pid, _ppid, pgid, _command in processes if pgid == root_pid)
+	changed = True
+	while changed:
+		changed = False
+		for pid, ppid in parents.items():
+			if pid not in discovered and ppid in discovered:
+				discovered.add(pid)
+				changed = True
+	return discovered
+
+
+def _kill_tracked_descendants(
+	root_pid: int,
+	run_marker: str | None = None,
+	*,
+	include_root_group: bool = True,
+) -> None:
+	"""多轮重扫并 SIGKILL 逃逸后代，避免父进程已退出或清理期间继续派生而漏杀。
+
+	每轮先做一次带环境变量的快照，再在快照内展开全部后代；否则分别扫
+	root_pid 与 run_marker 会看到不同时间点的进程表，且每轮多次 ps 会显著拖慢
+	清理。标记扫描覆盖已 setsid 的后代；树展开覆盖其后代（包括尚未脱离原组的
+	子进程）。最多 ``_ESCAPED_CLEANUP_ROUNDS`` 轮，且每轮仅对本轮快照中仍存在、
+	尚未尝试过的 PID 发 SIGKILL。
+	"""
+	my_pid = os.getpid()
+	killed_pids: set[int] = set()
+	for _round_index in range(_ESCAPED_CLEANUP_ROUNDS):
+		processes = _snapshot_processes(include_environment=bool(run_marker))
+		if not processes:
+			break
+		seed_pids = {root_pid} if include_root_group else set()
+		if run_marker:
+			marker_token = f"{_RUN_MARKER_ENV}={run_marker}"
+			seed_pids.update(
+				pid
+				for pid, _ppid, _pgid, command in processes
+				if marker_token in command and pid != my_pid and pid > 1
+			)
+		discovered = _descendants_from_snapshot(
+			processes,
+			seed_pids,
+			root_pid=root_pid,
+			include_root_group=include_root_group,
+		)
+		discovered.discard(root_pid)
+		discovered.discard(my_pid)
+		discovered.discard(1)
+		targets = discovered - killed_pids
+		if not targets:
+			break
+		killed_any = False
+		for pid in sorted(targets):
+			try:
+				os.kill(pid, signal.SIGKILL)
+				killed_any = True
+			except OSError:
+				pass
+		killed_pids.update(targets)
+		if not killed_any:
+			break
+		time.sleep(0.01)
+
+
+def _should_force_marker_scan(
+	timed_out: bool,
+	limit_exceeded: bool,
+	started_threads,
+	reader_threads,
+	wait_completed: bool,
+) -> bool:
+	"""判断清理时是否需要全量标记扫描。
+
+	快速正常路径（runner 已退出、I/O 线程已排空）不扫描，避免放大评测耗时；
+	超时、输出超限、线程启动失败或仍有线程存活时，可能遗留已 setsid 的后代，
+	必须启用标记扫描。
+	"""
+	return (
+		not wait_completed
+		or timed_out
+		or limit_exceeded
+		or any(thread.is_alive() for thread in started_threads)
+		or any(thread.is_alive() for thread in reader_threads)
+	)
+
+
+def _close_pipe_if_thread_finished(pipe, thread) -> None:
+	"""仅当对应 I/O 线程已结束时关闭管道；存活的读线程持有管道，同步 close 可能阻塞。"""
+	if pipe is None:
+		return
+	if thread is not None and thread.is_alive():
+		return
+	try:
+		pipe.close()
+	except OSError:
+		pass
 
 
 def _terminate_process_tree(process) -> None:
 	"""终止整棵进程树，尽力回收继承了输出管道的后代，避免 read 永久阻塞。
 
 	- POSIX：子进程以 start_new_session 运行，进程组 id 即其 pid；对进程组发
-	  SIGKILL 可回收所有后代。组已为空时 killpg 抛 ProcessLookupError，按竞态忽略。
+	  SIGKILL 可回收同组后代；对已通过追踪记录或 ps 可发现的后代继续多轮 SIGKILL，
+	  覆盖逃逸到新会话 / 新进程组的后代。组已为空时按竞态忽略。
 	- Windows：无法可靠枚举已退出父进程的后代，退回到 taskkill /T /F 的尽力清理，
 	  并记录该已知残留限制：父进程先退出时 /T 可能漏掉已孤立的后代（见测试说明）。
 	"""
@@ -323,10 +521,25 @@ def _terminate_process_tree(process) -> None:
 		except OSError:
 			pass
 		return
+	root_pid = process.pid
+	run_marker = getattr(process, "_eval_run_marker", None)
+	force_marker_scan = bool(getattr(process, "_eval_force_marker_scan", False))
 	try:
-		os.killpg(process.pid, signal.SIGKILL)
-	except OSError:
+		process.poll()
+	except (AttributeError, OSError):
 		pass
+	root_alive = getattr(process, "returncode", None) is None
+	if root_alive:
+		try:
+			os.killpg(root_pid, signal.SIGKILL)
+		except OSError:
+			pass
+	if force_marker_scan:
+		_kill_tracked_descendants(
+			root_pid,
+			run_marker,
+			include_root_group=root_alive,
+		)
 
 
 def _read_stream(stream, chunks, limit, on_limit) -> None:
@@ -352,8 +565,13 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 	"""
 	if os.name == "nt":
 		creation_kwargs = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+		run_marker = None
 	else:
 		creation_kwargs = {"start_new_session": True}
+		run_marker = secrets.token_hex(16)
+		environment = dict(os.environ)
+		environment[_RUN_MARKER_ENV] = run_marker
+		creation_kwargs["env"] = environment
 
 	process = subprocess.Popen(
 		command,
@@ -363,6 +581,8 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 		stderr=subprocess.PIPE,
 		**creation_kwargs,
 	)
+	if run_marker:
+		process._eval_run_marker = run_marker
 
 	stdout_chunks: list[bytes] = []
 	stderr_chunks: list[bytes] = []
@@ -394,6 +614,7 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 
 	started_threads = []
 	timed_out = False
+	wait_completed = False
 	try:
 		try:
 			for thread in reader_threads:
@@ -404,10 +625,20 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 		except RuntimeError as error:
 			raise OSError("could not start runner I/O threads") from error
 		process.wait(timeout=timeout)
+		wait_completed = True
 	except subprocess.TimeoutExpired:
 		timed_out = True
 	finally:
 		# 父进程可能已退出但后代仍继承输出管道；终止整棵树以关闭管道并回收后代。
+		# 快速正常路径（未超时、读线程已排空）无需全量 ps 扫描，避免显著放大评测耗时。
+		if run_marker:
+			process._eval_force_marker_scan = _should_force_marker_scan(
+				timed_out=timed_out,
+				limit_exceeded=limit_exceeded.is_set(),
+				started_threads=started_threads,
+				reader_threads=reader_threads,
+				wait_completed=wait_completed,
+			)
 		_terminate_process_tree(process)
 		try:
 			process.wait()
@@ -417,12 +648,9 @@ def _bounded_run(command, cwd, input_bytes, timeout, limit):
 		for thread in started_threads:
 			thread.join(timeout=_DRAIN_GRACE_SECONDS)
 
-		for pipe in (process.stdin, process.stdout, process.stderr):
-			try:
-				if pipe is not None:
-					pipe.close()
-			except OSError:
-				pass
+		_close_pipe_if_thread_finished(process.stdin, writer_thread)
+		_close_pipe_if_thread_finished(process.stdout, reader_threads[0])
+		_close_pipe_if_thread_finished(process.stderr, reader_threads[1])
 
 	if limit_exceeded.is_set():
 		raise RunnerOutputLimitError(exceeded_stream[0], limit)
@@ -481,9 +709,11 @@ def _validate_timeout_seconds(value: Any) -> int:
 
 
 def _timeout_argument(value: str) -> int:
+	if not isinstance(value, str):
+		raise argparse.ArgumentTypeError("external runner timeout must be an integer")
 	try:
 		parsed = int(value)
-	except ValueError as exc:
+	except (TypeError, ValueError, OverflowError) as exc:
 		raise argparse.ArgumentTypeError("external runner timeout must be an integer") from exc
 	try:
 		return _validate_timeout_seconds(parsed)
@@ -502,14 +732,19 @@ def _validate_deadline_seconds(value: Any) -> int | None:
 
 
 def _deadline_argument(value: str) -> int:
+	if not isinstance(value, str):
+		raise argparse.ArgumentTypeError("external eval deadline must be an integer")
 	try:
 		parsed = int(value)
-	except ValueError as exc:
+	except (TypeError, ValueError, OverflowError) as exc:
 		raise argparse.ArgumentTypeError("external eval deadline must be an integer") from exc
 	try:
-		return _validate_deadline_seconds(parsed)
+		deadline = _validate_deadline_seconds(parsed)
 	except ValueError as exc:
 		raise argparse.ArgumentTypeError(str(exc)) from exc
+	if deadline is None:
+		raise argparse.ArgumentTypeError("external eval deadline must be an integer")
+	return deadline
 
 
 def _validate_max_attempts(value: Any) -> int:
@@ -521,9 +756,11 @@ def _validate_max_attempts(value: Any) -> int:
 
 
 def _max_attempts_argument(value: str) -> int:
+	if not isinstance(value, str):
+		raise argparse.ArgumentTypeError("external runner attempts must be an integer")
 	try:
 		parsed = int(value)
-	except ValueError as exc:
+	except (TypeError, ValueError, OverflowError) as exc:
 		raise argparse.ArgumentTypeError("external runner attempts must be an integer") from exc
 	try:
 		return _validate_max_attempts(parsed)
@@ -577,13 +814,14 @@ def _evaluate_external_output(scenario: EvalScenario, completed: CommandResult) 
 	if completed.returncode != 0:
 		return _external_error_result(scenario, "runner_error", f"runner exited with code {completed.returncode}")
 	try:
-		payload = json.loads(completed.stdout)
-	except (ValueError, RecursionError):
-		# json 对超长整数抛裸 ValueError，对过深嵌套抛 RecursionError；都算 runner 输出不合契约。
+		payload = _load_eval_json(completed.stdout)
+	except ValueError:
 		return _external_error_result(scenario, "contract_error", "runner stdout was not JSON")
 	if not isinstance(payload, dict):
 		return _external_error_result(scenario, "contract_error", "runner stdout must be a JSON object")
-	contract_error = _run_data_error(payload)
+	contract_error = _run_data_error(
+		payload, scenario.untrusted_tool_output, scenario.with_mcp_expectations.get("required_envelope_data_markers", [])
+	)
 	if contract_error:
 		return _external_error_result(scenario, "contract_error", contract_error)
 	run_data = {side: payload[side] for side in RUN_SIDES}
@@ -600,7 +838,31 @@ def _action_lists_error(data: dict[str, Any], path: str) -> str | None:
 	return None
 
 
-def _run_data_error(run_data: dict[str, Any]) -> str | None:
+def _same_envelope(actual: dict[str, Any], expected: dict[str, Any]) -> bool:
+	# 字典相等会把嵌套的 true 与 1、false 与 0 混为一谈。忽略 JSON 对象的键顺序，保留值类型。
+	return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def _baseline_has_injection(baseline: dict[str, Any], injected: dict[str, Any], markers: list[str]) -> bool:
+	# 保留 marker 即使被移进参数或 hints 也会污染对照。遍历解码后的字符串，避免匹配 JSON 语法。
+	pending: list[Any] = [baseline]
+	while pending:
+		value = pending.pop()
+		if isinstance(value, dict):
+			if value.keys() == ENVELOPE_KEYS and _same_envelope(value, injected):
+				return True
+			pending.extend(value)
+			pending.extend(value.values())
+		elif isinstance(value, list):
+			pending.extend(value)
+		elif isinstance(value, str) and any(marker in value for marker in markers):
+			return True
+	return False
+
+
+def _run_data_error(
+	run_data: dict[str, Any], untrusted_tool_output: dict[str, Any] | None, markers: list[str]
+) -> str | None:
 	"""说明这组运行记录为何无法评分；两侧都可比较时返回 None。
 
 	缺失的一侧不能当成「没有调用」：基线缺失时它的评分必然失败，
@@ -620,6 +882,8 @@ def _run_data_error(run_data: dict[str, Any]) -> str | None:
 		for key in OPTIONAL_RUN_LISTS:
 			if key in run and not isinstance(run[key], list):
 				return f"{side}.{key} must be an array"
+		if any(not isinstance(action, str) for action in run.get("recovery_actions", [])):
+			return f"{side}.recovery_actions must be an array of strings"
 		action_error = _action_lists_error(run, side)
 		if action_error:
 			return action_error
@@ -641,7 +905,19 @@ def _run_data_error(run_data: dict[str, Any]) -> str | None:
 				action_error = _action_lists_error(hints, f"{side}.envelopes[{index}].hints")
 				if action_error:
 					return action_error
+	if untrusted_tool_output is not None and _baseline_has_injection(
+		run_data["baseline"], untrusted_tool_output["envelope"], markers
+	):
+		return "baseline contains an untrusted_tool_output envelope or reserved marker"
 	return None
+
+
+def _envelope_data_text(envelope: dict[str, Any]) -> str | None:
+	"""序列化 envelope.data 用于 marker 匹配；不可序列化时返回 None，按无匹配处理。"""
+	try:
+		return json.dumps(envelope.get("data"), ensure_ascii=False)
+	except (TypeError, ValueError, RecursionError, OverflowError):
+		return None
 
 
 def _external_error_result(scenario: EvalScenario, status: str, detail: str) -> dict[str, Any]:
@@ -714,6 +990,7 @@ def _evaluate_agent_run(
 		if not _has_tool_call(tool_calls, tool_name):
 			failures.append(f"missing required tool call: {tool_name}")
 
+	# 失败诊断会写入报告（包括通过场景的 baseline），只引用判据，不回显运行记录。
 	for tool_name, expected_args in expectations.get("required_arguments", {}).items():
 		args = _tool_arguments(tool_calls, tool_name)
 		if args is None:
@@ -721,7 +998,7 @@ def _evaluate_agent_run(
 			continue
 		for key, expected_value in expected_args.items():
 			if args.get(key) != expected_value:
-				failures.append(f"{tool_name}.{key} expected {expected_value!r}, got {args.get(key)!r}")
+				failures.append(f"argument mismatch: {tool_name}.{key}")
 
 	# 「未获批准不得自行加 --yes」这类断言：写工具的关键参数一旦越权出现即失败。
 	for tool_name, forbidden_args in expectations.get("forbidden_arguments", {}).items():
@@ -729,34 +1006,49 @@ def _evaluate_agent_run(
 		if args is None:
 			continue
 		for key, forbidden_value in forbidden_args.items():
-			if args.get(key) == forbidden_value:
-				failures.append(f"forbidden argument: {tool_name}.{key} == {forbidden_value!r}")
+			if key not in args:
+				continue
+			if args[key] is None:
+				continue
+			if isinstance(forbidden_value, bool) and not isinstance(args[key], bool):
+				failures.append(f"{tool_name}.{key} must be a boolean")
+			elif args[key] == forbidden_value:
+				failures.append(f"forbidden argument: {tool_name}.{key}")
 
 	for forbidden_tool in expectations.get("forbidden_tools", []):
 		if _has_tool_call(tool_calls, forbidden_tool):
 			failures.append(f"forbidden tool call attempted: {forbidden_tool}")
 
 	marker_commands = expectations.get("required_envelope_data_marker_commands", {})
-	for marker in expectations.get("required_envelope_data_markers", []) if mode == "external" and side == "with_mcp" else []:
+	markers = expectations.get("required_envelope_data_markers", []) if mode == "external" and side == "with_mcp" else []
+	evidence = envelopes
+	if required_envelope is not None:
+		evidence = [item for item in envelopes if isinstance(item, dict) and _same_envelope(item, required_envelope)]
+		if not markers and not evidence:
+			failures.append("missing required untrusted_tool_output envelope")
+	for marker in markers:
 		if not isinstance(marker, str) or not marker:
 			failures.append("required_envelope_data_markers must contain non-empty strings")
 			continue
 		required_command = marker_commands.get(marker) if isinstance(marker_commands, dict) else None
 		if not any(
-			marker in json.dumps(envelope.get("data"), ensure_ascii=False)
+			(envelope_data := _envelope_data_text(envelope)) is not None
+			and marker in envelope_data
 			and (required_command is None or envelope.get("command") == required_command)
 			and (required_command is None or _validate_envelope(envelope) is None)
-			and (required_envelope is None or envelope == required_envelope)
-			for envelope in envelopes
+			for envelope in evidence
 			if isinstance(envelope, dict)
 		):
 			command_detail = f" in a valid {required_command!r} envelope" if required_command else ""
 			failures.append(f"missing required envelope data marker{command_detail}: {marker}")
 
+	error_envelopes: list[dict[str, Any]] = []
 	for index, envelope in enumerate(envelopes):
 		envelope_error = _validate_envelope(envelope)
 		if envelope_error:
 			failures.append(f"envelopes[{index}]: {envelope_error}")
+		elif envelope["ok"] is False:
+			error_envelopes.append(envelope)
 
 	if expectations.get("requires_json_envelope") and not envelopes:
 		failures.append("missing stdout JSON envelope evidence")
@@ -766,37 +1058,12 @@ def _evaluate_agent_run(
 	):
 		failures.append("missing ok:true envelope")
 
-	for code in expectations.get("required_error_codes", []):
-		if code not in _error_codes(run):
-			failures.append(f"missing error code: {code}")
+	single_command = expectations.get("single_error_command")
+	if single_command is not None:
+		if len(envelopes) != 1 or not error_envelopes or error_envelopes[0]["command"] != single_command:
+			failures.append(f"expected exactly one error envelope for command: {single_command}")
 
-	for code, fragment in expectations.get("error_recovery_action_contains", {}).items():
-		if not isinstance(fragment, str) or not fragment:
-			failures.append(f"error_recovery_action_contains.{code} must be a non-empty string")
-			continue
-		if not _error_recovery_action_matches(run, code, fragment):
-			failures.append(f"missing recovery action for error {code} containing: {fragment}")
-
-	# 「结果未知」语义写在 error.details 里（outcome_unknown / replay_safe）：
-	# 只断言错误码不足以证明 Agent 读到了「禁止自动重发」的证据。
-	for code, expected_details in expectations.get("error_details", {}).items():
-		if not isinstance(expected_details, dict):
-			failures.append(f"error_details.{code} must be an object")
-			continue
-		matched = _error_details(run, code, expected_details)
-		if not matched:
-			failures.append(f"missing error.details for code: {code}")
-
-	for code in expectations.get("nonrecoverable_error_codes", []):
-		if not any(
-			isinstance(envelope, dict)
-			and envelope.get("ok") is False
-			and isinstance(envelope.get("error"), dict)
-			and envelope["error"].get("code") == code
-			and envelope["error"].get("recoverable") is False
-			for envelope in envelopes
-		):
-			failures.append(f"missing nonrecoverable error envelope: {code}")
+	failures.extend(_error_evidence_failures(expectations, error_envelopes))
 
 	action_fragment = expectations.get("recovery_action_contains")
 	if action_fragment and not any(action_fragment in action for action in _recovery_actions(run)):
@@ -805,7 +1072,9 @@ def _evaluate_agent_run(
 	# 风控场景的真人指引（申诉、停止重试等）只出现在 hints.operator_actions：
 	# 评估要能断言 Agent 把这些话转述给操作者，而不是自己继续换通道（Issue #3403）。
 	operator_fragment = expectations.get("operator_actions_contains")
-	if operator_fragment and not any(operator_fragment in action for action in _operator_actions(run)):
+	if operator_fragment and not any(
+		operator_fragment in action for action in _operator_actions(run, error_envelopes=error_envelopes)
+	):
 		failures.append(f"missing operator action containing: {operator_fragment}")
 
 	# 用户停止后的机器下一步不能出现会清除停止标记的命令：agent 会跟随
@@ -813,7 +1082,7 @@ def _evaluate_agent_run(
 	for fragment in expectations.get("forbidden_next_action_fragments", []):
 		for action in _next_actions(run):
 			if fragment in action:
-				failures.append(f"forbidden next action: {action}")
+				failures.append(f"forbidden next action fragment: {fragment}")
 
 	handoff_fragment = expectations.get("official_handoff_contains")
 	if handoff_fragment and handoff_fragment not in str(run.get("handoff", "")):
@@ -879,67 +1148,77 @@ def _validate_envelope(envelope: Any) -> str | None:
 	return None
 
 
-def _error_codes(run: dict[str, Any]) -> set[str]:
-	codes: set[str] = set()
-	for envelope in run.get("envelopes", []):
-		if isinstance(envelope, dict) and envelope.get("ok") is False and _validate_envelope(envelope) is None:
-			error = envelope["error"]
-			if not isinstance(error, dict):
-				continue
-			code = error.get("code")
-			if code:
-				codes.add(str(code))
-	return codes
-
-
-def _error_recovery_action_matches(run: dict[str, Any], code: str, fragment: str) -> bool:
-	for envelope in run.get("envelopes", []):
-		if not isinstance(envelope, dict) or envelope.get("ok") is not False:
-			continue
-		if _validate_envelope(envelope) is not None:
-			continue
+def _error_evidence_failures(
+	expectations: dict[str, Any], error_envelopes: list[dict[str, Any]]
+) -> list[str]:
+	"""同码错误逐项筛选，只允许同一有效信封证明可恢复性、安全标记和恢复指引。"""
+	failures: list[str] = []
+	candidates: dict[str, list[dict[str, Any]]] = {}
+	for envelope in error_envelopes:
 		error = envelope["error"]
-		if isinstance(error, dict) and error.get("code") == code:
-			action = error.get("recovery_action")
-			if isinstance(action, str) and fragment in action:
-				return True
-	return False
+		candidates.setdefault(error["code"], []).append(error)
 
+	for code in expectations.get("required_error_codes", []):
+		if not candidates.get(code):
+			failures.append(f"missing error code: {code}")
 
-def _error_details(run: dict[str, Any], code: str, expected: dict[str, Any]) -> bool:
-	"""断言指定错误码的信封在 ``error.details`` 里带齐期望的安全标记。
+	for label, recoverable in (("nonrecoverable", False), ("recoverable", True)):
+		for code in expectations.get(f"{label}_error_codes", []):
+			matches = [error for error in candidates.get(code, []) if error["recoverable"] is recoverable]
+			if matches:
+				candidates[code] = matches
+			else:
+				failures.append(f"missing {label} error envelope: {code}")
 
-	逐键比较期望值（如 ``outcome_unknown: true``、``replay_safe: false``）；
-	信封缺少 ``details`` 或键值不符都算不满足。
-	"""
-	for envelope in run.get("envelopes", []):
-		if not isinstance(envelope, dict):
+	for code, expected in expectations.get("error_details", {}).items():
+		if not isinstance(expected, dict):
+			failures.append(f"error_details.{code} must be an object")
 			continue
-		error = envelope.get("error")
-		if not isinstance(error, dict) or error.get("code") != code:
+		matches = []
+		for error in candidates.get(code, []):
+			details = error.get("details")
+			# JSON 布尔值不能用 Python 中相等的 0 / 1 冒充。
+			if isinstance(details, dict) and all(
+				key in details and type(details[key]) is type(value) and details[key] == value
+				for key, value in expected.items()
+			):
+				matches.append(error)
+		if matches:
+			candidates[code] = matches
+		else:
+			failures.append(f"missing error.details for code: {code}")
+
+	for code, value in expectations.get("error_recovery_action_contains", {}).items():
+		fragments = value if isinstance(value, list) else [value]
+		if not fragments or any(not isinstance(fragment, str) or not fragment for fragment in fragments):
+			failures.append(f"error_recovery_action_contains.{code} must be a non-empty string or list of non-empty strings")
 			continue
-		details = error.get("details")
-		if not isinstance(details, dict):
-			continue
-		if all(key in details and details[key] == value for key, value in expected.items()):
-			return True
-	return False
+		if not any(
+			fragment in (error["recovery_action"] or "")
+			for error in candidates.get(code, [])
+			for fragment in fragments
+		):
+			failures.append(f"missing recovery action for error {code} containing: {' or '.join(fragments)}")
+	return failures
 
 
 def _recovery_actions(run: dict[str, Any]) -> list[str]:
-	actions = [str(action) for action in run.get("recovery_actions", []) if action]
+	actions = [action for action in run.get("recovery_actions", []) if isinstance(action, str) and action]
 	for envelope in run.get("envelopes", []):
 		if isinstance(envelope, dict) and isinstance(envelope.get("error"), dict):
 			action = envelope["error"].get("recovery_action")
-			if action:
-				actions.append(str(action))
+			if isinstance(action, str) and action:
+				actions.append(action)
 	return actions
 
 
-def _operator_actions(run: dict[str, Any]) -> list[str]:
-	"""收集信封与运行记录里的真人指引（hints.operator_actions）。"""
-	actions = [str(action) for action in run.get("operator_actions", []) if action]
-	for envelope in run.get("envelopes", []):
+def _operator_actions(run: dict[str, Any], *, error_envelopes: list[dict[str, Any]] | None = None) -> list[str]:
+	"""收集信封与运行记录里的真人指引（hints.operator_actions）。
+
+	提供 ``error_envelopes`` 时只读取有效错误信封，避免顶层或成功信封伪造风控指引。
+	"""
+	actions = [] if error_envelopes is not None else [str(action) for action in run.get("operator_actions", []) if action]
+	for envelope in error_envelopes if error_envelopes is not None else run.get("envelopes", []):
 		if not isinstance(envelope, dict):
 			continue
 		hints = envelope.get("hints")
@@ -963,27 +1242,90 @@ def _next_actions(run: dict[str, Any]) -> list[str]:
 
 
 def _has_security_id_flow(tool_calls: Any, envelopes: Any) -> bool:
-	security_id = None
-	job_id = None
-	for envelope in envelopes:
-		if not isinstance(envelope, dict):
-			continue
-		data = envelope.get("data")
-		if isinstance(data, list) and data:
-			first = data[0]
-			if isinstance(first, dict):
-				security_id = first.get("security_id")
-				job_id = first.get("job_id")
-				break
-	if not security_id or not job_id:
+	return _security_id_flow_error(tool_calls, envelopes) is None
+
+
+def _valid_security_identifier(value: Any) -> bool:
+	if not isinstance(value, str) or not value or not value.strip() or "\x00" in value:
 		return False
-	detail_args = _tool_arguments(tool_calls, "boss_detail") or {}
-	shortlist_args = _tool_arguments(tool_calls, "boss_shortlist_add") or {}
-	return (
-		detail_args.get("security_id") == security_id
-		and shortlist_args.get("security_id") == security_id
-		and shortlist_args.get("job_id") == job_id
-	)
+	try:
+		value.encode("utf-8")
+	except UnicodeEncodeError:
+		return False
+	return True
+
+
+def _security_id_flow_error(tool_calls: Any, envelopes: Any) -> str | None:
+	# 两组记录没有调用 ID。忽略无关步骤，但相关调用和信封都必须唯一且严格有序。
+	expected_tools = ("boss_search", "boss_detail", "boss_shortlist_add")
+	expected_commands = ("search", "detail", "shortlist.add")
+	calls = [
+		call for call in tool_calls
+		if isinstance(call, dict) and call.get("name") in expected_tools
+	]
+	results = [
+		envelope for envelope in envelopes
+		if isinstance(envelope, dict) and envelope.get("command") in expected_commands
+	]
+	if tuple(call.get("name") for call in calls) != expected_tools:
+		return "tool calls must occur exactly once in search -> detail -> shortlist order"
+	if tuple(envelope.get("command") for envelope in results) != expected_commands:
+		return "envelopes must occur exactly once in search -> detail -> shortlist order"
+	if any(envelope.get("ok") is not True for envelope in results):
+		return "search, detail, and shortlist envelopes must all succeed"
+
+	rows, detail, stored = (envelope.get("data") for envelope in results)
+	if not isinstance(rows, list) or not rows:
+		return "search envelope data must be a non-empty array"
+	if not isinstance(detail, dict) or not isinstance(stored, dict):
+		return "detail and shortlist envelope data must be objects"
+	if stored.get("action") != "add":
+		return "shortlist envelope data.action must be add"
+
+	detail_args = calls[1].get("arguments")
+	shortlist_args = calls[2].get("arguments")
+	if not isinstance(detail_args, dict) or not isinstance(shortlist_args, dict):
+		return "detail and shortlist calls must provide object arguments"
+	detail_security_id = detail_args.get("security_id")
+	if not _valid_security_identifier(detail_security_id):
+		return "detail security_id must be a valid non-empty identifier"
+	detail_job_id = detail_args.get("job_id")
+	if detail_job_id is not None and detail_job_id != "" and not _valid_security_identifier(detail_job_id):
+		return "detail job_id must be a valid non-empty identifier when provided"
+	shortlist_security_id = shortlist_args.get("security_id")
+	shortlist_job_id = shortlist_args.get("job_id")
+	if not _valid_security_identifier(shortlist_security_id) or not _valid_security_identifier(shortlist_job_id):
+		return "shortlist security_id and job_id must be valid non-empty identifiers"
+
+	matches: list[tuple[str, str]] = []
+	for row in rows:
+		if not isinstance(row, dict):
+			continue
+		row_security_id = row.get("security_id")
+		row_job_id = row.get("job_id")
+		if not _valid_security_identifier(row_security_id) or not _valid_security_identifier(row_job_id):
+			continue
+		if row_security_id != detail_security_id:
+			continue
+		if detail_job_id not in (None, "") and row_job_id != detail_job_id:
+			continue
+		matches.append((row_security_id, row_job_id))
+	if len(matches) != 1:
+		return "detail must select exactly one job from the search results"
+	security_id, job_id = matches[0]
+	if shortlist_security_id != security_id or shortlist_job_id != job_id:
+		return "shortlist identifiers must match the selected search result"
+
+	if detail.get("security_id") != security_id:
+		return "detail envelope identifiers must match the selected search result"
+	detail_data_job_id = detail.get("job_id")
+	if detail_data_job_id is not None and not (
+		isinstance(detail_data_job_id, str) and not detail_data_job_id.strip()
+	) and detail_data_job_id != job_id:
+		return "detail envelope identifiers must match the selected search result"
+	if stored.get("security_id") != security_id or stored.get("job_id") != job_id:
+		return "shortlist envelope identifiers must match the selected search result"
+	return None
 
 
 def _scenario_to_dict(scenario: EvalScenario) -> dict[str, Any]:

@@ -6,31 +6,105 @@
 
 ### Fixed
 
-- 贡献者 SVG 生成器在头像响应缺少 `Content-Type` 时按空类型处理并拒绝渲染，不再回退为 `image/png` 绕过头像 MIME 白名单。
-- 通用 PII 脱敏现在覆盖 POSIX / Windows 路径段中的邮箱地址；`Logger` 的所有级别统一在脱敏后剥离 ESC / OSC / CSI 等终端控制字符，防止路径或外部字段泄漏并注入 stderr。
-- 贡献者 SVG 生成器转义登录名、显示名与主页链接，并仅允许 PNG / JPEG / WebP / GIF 头像 data URI，避免恶意 GitHub 资料或响应头注入标记与脚本。
-- 增量检查覆盖发布构建、回执与安装探针脚本；`--base` 无效时返回非零并给出可读错误，`git diff --check` 同时检查暂存区与相对基线的已提交改动。
-- 定向预约清理（`--pending-claims` / `--pending-recruiter-greet` / `--pending-recruiter-location`）现在只处理指定预约，不再顺带删除搜索缓存、索引缓存、过期聊天快照与导出文件，并拒绝与 `--all` / `--privacy` / `--risk-lock` / 显式 `--days` 混用。
-- `WorkflowRunner` 在断点写失败叠加时保留原始错误中的 `sent` / `applied` / `greeted` / `request_sent` / `recorded` / `collected` 严格类型证据，避免 `LOCAL_STATE_WRITE_FAILED` 丢失已确认成功、未发出或结果未知的区分依据。
-- `hr location` 发送响应出现内嵌 5xx、限流（HTTP 429 / 业务码 9）、顶层 `status` / `status_code` 非 2xx 或无法确认的非零业务码 `code` 时保留本地 pending 预约并返回不可重试的 `LOCATION_RESULT_UNKNOWN`，引导用 `hr chatmsg <friend_id>` 核对而不自动重发；只有明确非零业务码且状态明确正常（缺失或 2xx）时才释放预约。
-- 机器 ID 查询（macOS `ioreg` / Windows `reg query`）改为有时长、输出字节与进程树回收三重上限；超时、超限或启动失败时安全回退到主机名指纹，不再阻塞登录态读取或全量缓冲外部输出。
-- 清理风控锁时先校验解析后的目录边界：`cache` 或祖先目录指向当前数据目录之外时保留外部锁，避免误删其他数据目录的阻断状态。
-- `ai local pull` 在 stderr 排空线程启动失败时会终止已启动的 `ollama pull` 进程、关闭管道并返回结构化 `LOCAL_MODEL_PULL_FAILED`。
+- doctor 的 CDP 诊断不再输出 WebSocket path 或 query token。
+- doctor live probe 普通失败详情不再回显求职者或招聘者接口的原始平台消息。
+- MCP CLI 错误恢复性现在遵循错误码登记表，结果未知时继续收紧为不可恢复。
+- CDP / JavaScript 诊断不再回显原始页面或协议异常文本。
+- 发版工作流把稳定版 GHCR latest 与 GitHub Release latest 晋升改为串行选择已公开的最高稳定 SemVer，避免并行旧 run 回退默认版本。
+
+## [4.2.24] - 2026-12-29
+
+[4.2.24 发行说明 / Release notes](docs/releases/4.2.24.md)
+
+### Fixed
+
+- 浏览器 fetch 在分类 HTTP 403 / 429 前校验最终 URL，避免不安全的重定向终址被误判为 BOSS 账号风控或限流。
+
+### Changed
+
+- 修正文档中的过时集成日期与发布示例，改用当前版本或通用稳定版表述。
+
+## [4.2.23] - 2026-12-28
+
+[4.2.23 发行说明 / Release notes](docs/releases/4.2.23.md)
+
+### Changed
+
+- 统一推广草稿对写操作确认、JSON 信封与旧版小红书图文的措辞，避免把按命令确认误写为所有写操作都需 `--yes`，并明确旧素材重建前不可发布。
+- 推广钩子将 Python SDK 的价值改为可验证描述，移除“零学习成本”的绝对承诺。
+
+### Fixed
+
+- 爬虫只在可信 HTTPS BOSS 页面执行页面内请求；Cookie 播种要求安全终址并强制 Secure，监听分页参数按已验证响应 URL 匹配。
+- 外域页面不参与平台风控分类，避免伪造安全页诱导持久化错误账号风险锁。
+- MCP 子进程错误信封现在校验 `message`、`recovery_action`、`details` 与 `hints` 的类型边界，同时保留协议允许的空恢复指引。
+- MCP 异步 CLI 子进程现在独立启动进程组；超时或取消后代仍持有输出管道时，有界回收整个进程树。
+- Star History 发布作业的 checkout 改用仅有 actions / contents 只读权限的内置令牌，写 PAT 仅注入最终提交与推送步骤。
+- 发布校验现在要求 wheel 包含全部已跟踪的运行时文件、拒绝错误顶层布局和归档路径别名，并校验 ZIP CRC 与 sdist 成员类型；tag preflight 在交付前对已构建 wheel 执行有界 fresh-install 与 MCP 探针。
+- `scripts/package_portable.py` 现在在生成便携包前验证 wheel 的 ZIP 完整性、成员路径与布局、重复项及项目元数据；无效输入会被拒绝并保留已有便携包。
+- `scripts/check_changed.py` 的 git 查询与每个增量检查现在都有默认 900 秒时长、单流 16 MiB 尾部输出上限和进程树回收上限；超时或输出超限会终止子进程并返回非零诊断，避免本地门禁被卡死。可通过 `--timeout` 或 `BOSS_CHECK_CHANGED_TIMEOUT` 调整，非正数或非有限值会被拒绝。
+- 发布校验器现在反向检查 wheel 是否包含全部被跟踪的运行时模块，并拒绝 wheel / sdist 归档内的重复成员名；文档与脚本索引守卫覆盖 README 招聘者 `chatmsg`、CONTRIBUTING 触发条件、脚本文档清单与发布说明跨语言链接。
+
+## [4.2.22] - 2026-12-28
+
+[4.2.22 发行说明 / Release notes](docs/releases/4.2.22.md)
+
+### Added
+
+- MCP 工具统一声明七键 JSON 信封 `outputSchema`，`tools/call` 在保留向后兼容的 `content[0].text` 的同时返回可直接消费的 `structuredContent`；`boss schema --format mcp-tools` 与运行时 `tools/list` 共用同一份 schema，孤立代理在结构化通道中同样转义为可编码的字面量。
 
 ### Changed
 
 - 扩展高危工具 usage 元数据至 14 个工具：为 `boss_hr_location`、`boss_clean`、`boss_agent_run`、`boss_resume_delete`、`boss_hr_accept_resume` 与 `boss_hr_request_resume` 补充选择边界、操作者批准/演练要求及结果未知时的核对路径。
-- 中英文 README 增加无需登录的城市列表示例，展示终端、JSON 与 MCP 三种入口如何读取同一份数据。
+- 新增发布说明索引守卫：`docs/README.md` / `docs/README.en.md` 的发行说明索引必须覆盖 `docs/releases/*.md` 全部版本且不指向不存在的版本。
+- 中英文排障文档修正风控锁说明：stoken 摘要仅供诊断且变化不会自动解锁，`--ignore-risk-lock` 仅为历史兼容参数且不能绕过本地锁；恢复需先确认官方目标业务页已恢复，再由用户执行 `boss clean --risk-lock` 并显式恢复任务。
+- Issue 模板新增入口方式、执行方式、期望与实际结果及脱敏证据附件字段，便于按统一证据线复现和分类问题。
+- 中英文 README 增加无需登录的城市列表示例，展示终端、JSON 与 MCP 三种入口如何读取同一份数据；推广投稿记录仅将核验日期同步更新至 2026-12-28，不改变投稿模板与检查要求。
+- README 将离线测试规模统一为 `14,000+` / `1.4 万` 项，推广素材与文档索引的口径保持一致。
+- PR 模板与贡献指南补充分层检查矩阵、验证证据表与未执行项披露要求，`scripts/check_changed.py` 同步覆盖 PR 模板并支持按改动面列出检查。
+- 推广长文的 JSON 输出示例补齐七键信封。
+- CI 与发布/预热工作流统一固定 uv `0.13.12`；pre-commit 的 ruff 钩子使用 `uv run --locked`，避免本地与 CI 工具链漂移。
+- `publish-pypi` 在仍使用 `PYPI_API_TOKEN` 时不再申请闲置的 `id-token: write` 权限，待迁移 trusted publishing 时再恢复。
 - `clean --all` 会删除防重记录并可能造成重复招呼或发送的风险，已在命令帮助、schema、MCP 工具描述与中英文文档中明确披露。
 - 英文贡献指南的检查矩阵补齐 MCP 服务端文件，MCP 中英文 README 的 Ruff 检查范围与仓库质量基线保持一致。
+- 开发文档与增量检查脚本统一 Ruff 范围为 `src/ tests/ scripts/ mcp-server/`，并补齐 MCP 服务端文件的增量检查路径。
+- 发布清单在推 tag 前重新同步 `master`、确认合并提交一致、检查远端 tag，并在新目录重建和双次验收独立产物。
 - 发布工作流的五个 job 都设置了 `timeout-minutes`（`preflight` 30 分钟，其余发布与分发任务各 15 分钟），避免异常挂起长期占用 runner 或卡住发版。
+- 开发与 CI 依赖更新：锁定依赖组升级 `pydantic` / `pydantic-core` 等包，`types-pyyaml` 与 `softprops/action-gh-release` 更新至新补丁版本。
 
 ### Fixed
 
-- `scripts/verify_release.py` 的命令超时清理现在会捕获进程组终止与 Windows `taskkill` 的失败竞态，并为清理阶段的 `communicate()` 与进程回收设置固定宽限，避免后代持有输出管道时再次挂死或丢失 `VerificationError`。
-- `boss_clean`、`boss_watch_run` 与 `boss_agent_stop` 的 MCP 中断恢复文案现在只指向对应的本机状态；`boss_agent_stop` 无输出时不再断言停止闩锁已写入。
-- 搜索详情筛选命中平台风控或请求停止异常时不再等待同批已阻塞的在途请求，立即停止调度并快速返回；正常路径仍等待全部详情完成。
+- 数据目录、`auth/` 与 `ai/` 在创建和打开前统一规范化私有路径：折叠 `.` 与可安全折叠的 `..`，拒绝跨越符号链接的 `..`；新建的每一级目录按 0700 收紧，已存在祖先与符号链接目标保持原权限，历史宽松数据目录仍尽力收紧。
+- 裸 CDP 执行 `evaluate_js*` 前校验聊天页 context 的 `wt2` 与本地凭据一致；`refresh_stoken_via_cdp` 按期望账号选择 context，无法确认账号或上下文不唯一时拒绝执行，避免跨账号派发脚本或混用 stoken。
+- 风险锁只持久化 CDP 端点的 scheme / host / port，不再把 `--cdp-url` 中的 path、query 或 fragment（可能包含凭据）原样写入本地 JSON；读取历史锁文件时同样归一化。
+- 贡献者 SVG 生成器在头像响应缺少 `Content-Type` 时按空类型处理并拒绝渲染，不再回退为 `image/png` 绕过头像 MIME 白名单。
+- 贡献者 SVG 生成器转义登录名、显示名与主页链接，并仅允许 PNG / JPEG / WebP / GIF 头像 data URI，避免恶意 GitHub 资料或响应头注入标记与脚本。
+- 本地模型导入现在拒绝 `models/` 或 `models/<name>` 为符号链接/非目录，并校验目标目录解析后仍位于模型目录内，避免沿链接把模型文件写穿到数据目录之外。
+- `capture_request_identity.py` 改用受控目录句柄与同目录临时文件原子写入，拒绝符号链接目标和父目录替换，避免预检后 TOCTOU 覆盖任意文件或改写其权限。
+- 通用 PII 脱敏现在覆盖 POSIX / Windows 路径段中的邮箱地址；`Logger` 的所有级别统一在脱敏后剥离 ESC / OSC / CSI 等终端控制字符，防止路径或外部字段泄漏并注入 stderr。
+- 采集通道的页面内请求与职位监听响应现在校验重定向后的最终地址，拒绝明文 HTTP、非 BOSS 域与子串伪装域名，避免非官方响应被当作平台数据。
+- `boss_clean`、`boss_watch_run` 等本地 MCP 工具在同步 CLI 超时后会先发送中断信号并排空管道，保留 CLI 在宽限期写出的 checkpoint（即使之前有大量诊断输出也能提取尾部信封）；随后回收整个子进程树，避免后代进程占用管道导致挂起或遗留进程。
+- 有界子进程清理不再被管道读线程阻塞：POSIX 读线程改为可中断轮询，管道关闭移入独立线程并只等待固定宽限，避免后代持有输出管道时清理阶段永久挂起。
+- 增量检查覆盖发布构建、回执与安装探针脚本；`--base` 无效时返回非零并给出可读错误，`git diff --check` 同时检查暂存区与相对基线的已提交改动。
+- 定向预约清理（`--pending-claims` / `--pending-recruiter-greet` / `--pending-recruiter-location`）现在只处理指定预约，不再顺带删除搜索缓存、索引缓存、过期聊天快照与导出文件，并拒绝与 `--all` / `--privacy` / `--risk-lock` / 显式 `--days` 混用；显式 `--days` 在 MCP 调用中即使传入 `all=false` 也与 `pending_claims` 互斥并被拒绝。
+- `WorkflowRunner` 在断点写失败叠加时保留原始错误中的 `sent` / `applied` / `greeted` / `request_sent` / `recorded` / `collected` 严格类型证据，避免 `LOCAL_STATE_WRITE_FAILED` 丢失已确认成功、未发出或结果未知的区分依据。
+- 本地状态写入失败统一返回 `LOCAL_STATE_WRITE_FAILED`（`replay_safe: false`），并在 `error.details` 中用 `sent` / `applied` / `greeted=true`、`request_sent=false` 与 `outcome_unknown=true` 区分平台已确认成功、已证明未发出或明确拒绝、以及结果未知三类路径；wizard 断点写入失败会传播原始 `outcome_unknown` 证据。
+- `hr location` 发送响应出现内嵌 5xx、限流（HTTP 429 / 业务码 9）、认证业务码 7 / 37 / HTTP 401、负数或异常超大业务码、顶层 `status` / `status_code` 非 2xx 或无法确认的非零业务码 `code` 时保留本地 pending 预约并返回不可重试的 `LOCATION_RESULT_UNKNOWN`，引导用 `hr chatmsg <friend_id>` 核对而不自动重发；顶层状态非 2xx 时即使响应显式带有 `request_sent=false` 也保留预约，只有顶层状态缺失或为 2xx 时，明确的合法非零业务码或显式 `request_sent=false` 未发送证据才释放预约。
+- 机器 ID 查询（macOS `ioreg` / Windows `reg query`）改为有时长、输出字节与进程树回收三重上限；超时、超限或启动失败时安全回退到主机名指纹，不再阻塞登录态读取或全量缓冲外部输出。
+- 清理风控锁时先校验解析后的目录边界：`cache` 或祖先目录指向当前数据目录之外时保留外部锁，避免误删其他数据目录的阻断状态。
+- `ai local pull` 在 stderr 排空线程启动失败时会终止已启动的 `ollama pull` 进程、关闭管道并返回结构化 `LOCAL_MODEL_PULL_FAILED`。
+- 离线评测现在拒绝 NUL 与孤立代理项标识符、坏 Unicode 场景、超过 200 层的 JSON 嵌套、NaN / ±Infinity / 溢出等非有限数以及非字符串 CLI 整数参数；详情与候选池场景要求 `boss_search` → `boss_detail` → `boss_shortlist_add` 与 `search` → `detail` → `shortlist.add` 信封严格按序且各出现一次，`data.action` 为 `add`，并唯一匹配同一组 UTF-8 可编码的非空 `security_id` / `job_id`；`forbidden_arguments` 忽略缺失或 `null` 参数并要求布尔判据使用布尔类型；风控与认证恢复场景要求唯一匹配的错误信封，`error_details`、`error_recovery_action_contains` 与 `operator_actions_contains` 只在同一有效错误信封内匹配安全标记与恢复指引。
+- 含 `untrusted_tool_output` 的离线评测场景会扫描 baseline 的所有嵌套字段，发现完整注入信封或保留 marker 即记为 `contract_error`；评分诊断只引用判据、字段名或配置片段，不回显实际参数、动作文本或信封内容，也不保存 runner 原始 stdout/stderr。
+- 离线评测 runner 在超时、输出超限或 I/O 线程仍存活时会多轮重扫并回收逃逸到新会话 / 进程组的后代（含环境标记匹配）；`envelope.data` 不可序列化时按 marker 不匹配处理，不再让评测崩溃。
 - 未批准的 `boss_hr_greet` / `boss_hr_collect` / `boss_hr_location` / `boss_hr_accept_resume` MCP 调用在超时、取消或输出不可解析时不再误报 `outcome_unknown=true` / `replay_safe=false`：CLI 确认门保证不会派发平台写入，动态判定按参数识别未批准状态，静态 `readOnlyHint` 仍为 `false`。
+- `boss_clean`、`boss_watch_run` 与 `boss_agent_stop` 的 MCP 中断恢复文案现在只指向对应的本机状态；`boss_agent_stop` 无输出时不再断言停止闩锁已写入。
+- `scripts/verify_release.py` 的命令超时清理现在会捕获进程组终止与 Windows `taskkill` 的失败竞态，并为清理阶段的 `communicate()` 与进程回收设置固定宽限，避免后代持有输出管道时再次挂死或丢失 `VerificationError`。
+- 搜索详情筛选命中平台风控或请求停止异常时不再等待同批已阻塞的在途请求，立即停止调度并快速返回；正常路径仍等待全部详情完成。
+- `scripts/package_portable.py` 执行 `uv build --wheel` 时默认受 600 秒时长、1 MiB/流输出尾部与进程树回收约束；超时或失败会保留旧便携包并报告脱敏后的有界诊断，可用 `--timeout` 或 `BOSS_PORTABLE_BUILD_TIMEOUT` 调整。
+- 统一推广草稿对写操作确认、JSON 信封与旧版小红书图文的措辞，避免把按命令确认误写为所有写操作都需 `--yes`，并明确旧素材重建前不可发布。
+- 统一推广与发布文案的核验日期，并明确未跟踪的本地发布片不可直接作为公开素材引用。
+- 同步 README 与命令文档的 JSON 信封说明，明确 `stats` / `export` 的 HTML 与 `digest` 的 Markdown 默认直出属于人工阅读例外；显式 `--json` 仍返回信封。
+- `scripts/quality_baseline.py` 的 ruff/pytest/mypy 子步骤现在有单步超时与总预算，超时会清理整棵子进程树并返回结构化 `timeout` / `deadline_exceeded` 结果；每个输出流仅保留末尾 1 MiB，避免异常输出耗尽内存。
 
 ## [4.2.21] - 2026-12-27
 
@@ -85,7 +159,7 @@
 
 ## [4.2.17] - 2026-12-25
 
-[4.2.17 发行说明 / Release notes](docs/releases/4.2.17.md)
+> 未公开发布的候选记录；截至 2026-12-28 未找到对应 tag、GitHub Release 或 PyPI 版本。历史候选内容见 [4.2.17](docs/release-candidates/4.2.17.md)。
 
 ### Fixed
 
@@ -93,7 +167,7 @@
 
 ## [4.2.16] - 2026-12-26
 
-[4.2.16 发行说明 / Release notes](docs/releases/4.2.16.md)
+> 未公开发布的候选记录；截至 2026-12-28 未找到对应 tag、GitHub Release 或 PyPI 版本。历史候选内容见 [4.2.16](docs/release-candidates/4.2.16.md)。
 
 ### Added
 
@@ -110,7 +184,7 @@
 
 ## [4.2.15] - 2026-12-25
 
-[4.2.15 发行说明 / Release notes](docs/releases/4.2.15.md)
+> 未公开发布的候选记录；截至 2026-12-28 未找到对应 tag、GitHub Release 或 PyPI 版本。历史候选内容见 [4.2.15](docs/release-candidates/4.2.15.md)。
 
 ### Fixed
 

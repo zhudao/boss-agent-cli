@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 from email.parser import BytesParser
+import importlib.util
 import hashlib
 import json
 import math
@@ -22,6 +23,18 @@ from typing import Any
 import zipfile
 
 from package_portable import parse_project_version
+try:
+	from wheel_validation import WheelValidationError, validate_wheel_archive
+except ModuleNotFoundError:
+	_validation_spec = importlib.util.spec_from_file_location(
+		"_boss_agent_wheel_validation", Path(__file__).with_name("wheel_validation.py")
+	)
+	if _validation_spec is None or _validation_spec.loader is None:
+		raise
+	_validation_module = importlib.util.module_from_spec(_validation_spec)
+	_validation_spec.loader.exec_module(_validation_module)
+	WheelValidationError = _validation_module.WheelValidationError
+	validate_wheel_archive = _validation_module.validate_wheel_archive
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -235,11 +248,14 @@ def check_git(
 	return result
 
 
-def check_member(name: str, version: str, *, sdist: bool, link: bool = False) -> None:
+def check_member(name: str, version: str, *, sdist: bool, link: bool = False, directory: bool = False) -> None:
 	path = PurePosixPath(name)
 	parts = path.parts
-	if link or path.is_absolute() or ".." in parts or "\\" in name or re.match(r"^[A-Za-z]:", name):
+	canonical = path.as_posix()
+	if link or path.is_absolute() or ".." in parts or "\\" in name or re.match(r"^[A-Za-z]:", canonical):
 		raise VerificationError(f"不允许的归档路径：{name}")
+	if name != canonical and not (directory and name == f"{canonical}/"):
+		raise VerificationError(f"不允许的非规范归档路径：{name}")
 	if sdist:
 		if not parts or parts[0] != f"boss_agent_cli-{version}":
 			raise VerificationError("源码包根目录与版本不一致")
@@ -293,6 +309,9 @@ def check_tracked_members(names: list[str], tracked: set[str], *, version: str) 
 		elif parts[0] == "boss_agent_cli" and len(parts) > 1:
 			# wheel 成员是包内相对路径，对应仓库里的 src/ 目录。
 			parts = ("src", *parts)
+		elif parts[0] == f"boss_agent_cli-{version}.data":
+			# wheel .data 是安装器生成的脚本/数据区，不对应源码树 tracked 文件。
+			continue
 		elif parts[0].startswith(f"boss_agent_cli-{version}.dist-info"):
 			continue
 		if not parts:
@@ -324,6 +343,61 @@ def _sdist_member_paths(names: list[str], *, version: str) -> set[str]:
 			continue
 		paths.add("/".join(path.parts[1:]))
 	return paths
+
+
+def _duplicate_members(names: list[str]) -> list[str]:
+	"""列出归一化后重复的成员名；重复项会让校验与安装看到不同内容。"""
+	seen: set[str] = set()
+	duplicates: list[str] = []
+	for name in names:
+		normalized = PurePosixPath(name).as_posix()
+		if normalized in seen and normalized not in duplicates:
+			duplicates.append(normalized)
+		seen.add(normalized)
+	return duplicates
+
+
+def _wheel_member_paths(names: list[str]) -> set[str]:
+	"""把 wheel 成员名转换为仓库根相对路径，忽略 dist-info 生成项。"""
+	paths: set[str] = set()
+	for name in names:
+		path = PurePosixPath(name)
+		if name.endswith("/") or not path.parts:
+			continue
+		parts = path.parts
+		if parts[0] == "boss_agent_cli":
+			paths.add("/".join(("src", *parts)))
+	return paths
+
+
+def check_wheel_layout(name: str, version: str) -> None:
+	"""拒绝 wheel 中包和 dist-info 以外的顶层成员。"""
+	parts = PurePosixPath(name).parts
+	if not parts or parts[0] not in {"boss_agent_cli", f"boss_agent_cli-{version}.dist-info"}:
+		raise VerificationError(f"wheel 顶层成员布局不正确：{name}")
+
+
+def check_wheel_completeness(wheel_names: list[str], tracked: set[str], *, version: str) -> dict[str, Any]:
+	"""要求每个 tracked 运行时文件都进入 wheel（反向完整性校验）。"""
+	required = {
+		path
+		for path in tracked
+		if path.startswith("src/boss_agent_cli/")
+	}
+	archived = _wheel_member_paths(wheel_names)
+	missing = sorted(required - archived)
+	if missing:
+		shown = ", ".join(missing[:_SDIST_MISSING_LIMIT])
+		if len(missing) > _SDIST_MISSING_LIMIT:
+			shown += f"；其余 {len(missing) - _SDIST_MISSING_LIMIT} 个已截断"
+		raise VerificationError(f"wheel 缺少 {len(missing)} 个运行时文件：{shown}")
+	return {
+		"ok": True,
+		"required_count": len(required),
+		"included_count": len(required & archived),
+		"missing_count": 0,
+		"missing": [],
+	}
 
 
 def check_sdist_completeness(sdist_names: list[str], tracked: set[str], *, version: str) -> dict[str, Any]:
@@ -366,13 +440,28 @@ def check_artifacts(directory: Path, version: str, *, root: Path | None = None, 
 	if len(wheels) != 1 or len(sdists) != 1:
 		raise VerificationError("产物目录必须恰好包含一个 wheel 和一个源码包，不能混入旧版本")
 	wheel, sdist = wheels[0], sdists[0]
-	if not wheel.name.startswith(f"boss_agent_cli-{version}-") or sdist.name != f"boss_agent_cli-{version}.tar.gz":
+	if sdist.name != f"boss_agent_cli-{version}.tar.gz":
 		raise VerificationError("产物文件名与目标版本不一致")
 	member_names: list[str] = []
 	with zipfile.ZipFile(wheel) as archive:
-		for member in archive.infolist():
-			check_member(member.filename, version, sdist=False, link=stat.S_ISLNK(member.external_attr >> 16))
-		member_names.extend(item.filename for item in archive.infolist())
+		wheel_members = archive.infolist()
+		wheel_duplicates = _duplicate_members([item.filename for item in wheel_members])
+		if wheel_duplicates:
+			raise VerificationError(f"wheel 含重复成员：{', '.join(wheel_duplicates[:5])}")
+		for member in wheel_members:
+			check_member(
+				member.filename,
+				version,
+				sdist=False,
+				link=stat.S_ISLNK(member.external_attr >> 16),
+				directory=member.is_dir(),
+			)
+			check_wheel_layout(member.filename, version)
+		try:
+			validate_wheel_archive(archive, wheel.name, version, allow_data=False)
+		except WheelValidationError as exc:
+			raise VerificationError(str(exc)) from exc
+		member_names.extend(item.filename for item in wheel_members if not item.is_dir())
 		metadata_name = f"boss_agent_cli-{version}.dist-info/METADATA"
 		if archive.namelist().count(metadata_name) != 1:
 			raise VerificationError("wheel 缺少唯一的版本元数据")
@@ -381,10 +470,23 @@ def check_artifacts(directory: Path, version: str, *, root: Path | None = None, 
 		check_metadata(archive.read(metadata_name), version)
 	with tarfile.open(sdist) as archive:
 		members = archive.getmembers()
+		sdist_duplicates = _duplicate_members([item.name for item in members])
+		if sdist_duplicates:
+			raise VerificationError(f"源码包含重复成员：{', '.join(sdist_duplicates[:5])}")
 		for member in members:
-			check_member(member.name, version, sdist=True, link=not (member.isfile() or member.isdir()))
-		member_names.extend(item.name for item in members)
-		metadata_members = [m for m in members if m.name == f"boss_agent_cli-{version}/PKG-INFO"]
+			if member.type == tarfile.GNUTYPE_SPARSE or (member.isfile() and member.name.endswith("/")):
+				raise VerificationError(f"源码包包含不允许的成员类型或路径：{member.name}")
+			check_member(
+				member.name,
+				version,
+				sdist=True,
+				link=not (member.isfile() or member.isdir()),
+				directory=member.isdir(),
+			)
+		member_names.extend(item.name for item in members if item.isfile())
+		metadata_members = [
+			m for m in members if m.name == f"boss_agent_cli-{version}/PKG-INFO" and m.isfile()
+		]
 		if len(metadata_members) != 1 or metadata_members[0].size > 1024 * 1024:
 			raise VerificationError("源码包缺少唯一或合理大小的元数据")
 		stream = archive.extractfile(metadata_members[0])
@@ -392,11 +494,14 @@ def check_artifacts(directory: Path, version: str, *, root: Path | None = None, 
 			raise VerificationError("源码包元数据不是普通文件")
 		with stream:
 			check_metadata(stream.read(), version)
-	sdist_member_names = [item.name for item in members]
+	sdist_member_names = [item.name for item in members if item.isfile()]
+	wheel_member_names = [item.filename for item in wheel_members]
+	wheel_completeness = None
 	sdist_completeness = None
 	if root is not None:
 		tracked = tracked_files(root, timeout=timeout)
 		check_tracked_members(member_names, tracked, version=version)
+		wheel_completeness = check_wheel_completeness(wheel_member_names, tracked, version=version)
 		sdist_completeness = check_sdist_completeness(sdist_member_names, tracked, version=version)
 	files = []
 	for path in (wheel, sdist):
@@ -408,6 +513,8 @@ def check_artifacts(directory: Path, version: str, *, root: Path | None = None, 
 	result: dict[str, Any] = {"wheel": str(wheel.resolve()), "files": files}
 	if sdist_completeness is not None:
 		result["sdist_completeness"] = sdist_completeness
+	if wheel_completeness is not None:
+		result["wheel_completeness"] = wheel_completeness
 	return result
 
 

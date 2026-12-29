@@ -55,6 +55,7 @@ def test_every_release_job_has_a_bounded_timeout():
 		"publish-pypi": 15,
 		"container": 15,
 		"release": 15,
+		"promote-latest": 15,
 		"registry": 15,
 	}
 
@@ -69,10 +70,11 @@ def test_pypi_publish_is_idempotent_and_stable_only():
 	assert "dist/*.whl" in run
 	assert "dist/*.tar.gz" in run
 	assert "|| true" not in run
-	assert job["permissions"]["id-token"] == "write"
+	assert job["permissions"] == {"contents": "read"}
 	# 当前真实发布凭据是 token；只有移除该 env/secret 后才能启用 OIDC attestations。
 	assert step["env"]["UV_PUBLISH_TOKEN"] == "${{ secrets.PYPI_API_TOKEN }}"
-	assert "不会上传 OIDC attestations" in WORKFLOW_PATH.read_text(encoding="utf-8")
+	workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+	assert "不会上传 OIDC attestations" in workflow_text
 
 
 def test_verified_dist_artifact_overwrites_on_rerun():
@@ -80,6 +82,24 @@ def test_verified_dist_artifact_overwrites_on_rerun():
 	upload = _action(preflight, "actions/upload-artifact@")
 
 	assert upload["with"]["overwrite"] is True
+
+
+def test_preflight_fresh_installs_the_accepted_wheel_before_final_receipt_check():
+	preflight = _workflow()["jobs"]["preflight"]
+	steps = preflight["steps"]
+	build_index = next(i for i, step in enumerate(steps) if step.get("name") == "Build from tracked release inputs")
+	fresh_index = next(i for i, step in enumerate(steps) if step.get("name") == "Fresh install accepted wheel")
+	final_index = next(i for i, step in enumerate(steps) if step.get("name") == "Verify release artifacts")
+	handoff_index = next(i for i, step in enumerate(steps) if step.get("id") == "handoff")
+	fresh = steps[fresh_index]
+
+	assert build_index < fresh_index < final_index < handoff_index
+	assert fresh["timeout-minutes"] == 10
+	assert "--artifacts dist --fresh-install" in fresh["run"]
+	assert "--python \"$RELEASE_PYTHON\" --timeout 180" in fresh["run"]
+	assert "${{" not in fresh["run"]
+	assert not fresh.get("env")
+	assert preflight.get("permissions", _workflow()["permissions"]) == {"contents": "read"}
 
 
 def test_github_release_runs_only_after_pypi_and_ghcr():
@@ -110,17 +130,11 @@ def test_only_the_final_job_creates_a_github_release():
 
 def test_prerelease_does_not_push_ghcr_latest():
 	job = _workflow()["jobs"]["container"]
-	build = job["steps"][-1]
 	run = _run_text(job)
-	guard = 'if [[ "$PRERELEASE" != "true" ]]'
 
-	assert build["env"]["PRERELEASE"] == "${{ needs.preflight.outputs.prerelease }}"
+	assert job["needs"] == "preflight"
 	assert 'docker push "$image:$VERSION"' in run
-	assert 'docker push "$image:latest"' in run
-	first = run.index(guard)
-	second = run.index(guard, first + 1)
-	assert first < run.index('tags+=(-t "$image:latest")')
-	assert second < run.index('docker push "$image:latest"')
+	assert 'docker push "$image:latest"' not in run
 
 
 def test_github_release_uses_versioned_body_and_generated_notes():
@@ -132,7 +146,28 @@ def test_github_release_uses_versioned_body_and_generated_notes():
 	assert options["generate_release_notes"] is True
 	assert options["draft"] is True
 	assert options["prerelease"] == "${{ needs.preflight.outputs.prerelease == 'true' }}"
-	assert options["make_latest"] == "${{ needs.preflight.outputs.prerelease == 'false' }}"
+	assert options["make_latest"] is False
+
+
+def test_latest_promotion_is_serialized_and_selects_highest_published_stable_release():
+	jobs = _workflow()["jobs"]
+	promote = jobs["promote-latest"]
+	release = jobs["release"]
+	container = jobs["container"]
+
+	assert promote["needs"] == ["preflight", "container", "release"]
+	assert promote["if"] == "${{ needs.preflight.outputs.prerelease == 'false' }}"
+	assert promote["concurrency"]["group"] == "release-latest-${{ github.repository }}"
+	assert promote["concurrency"]["cancel-in-progress"] is False
+	assert promote["permissions"] == {"contents": "write", "packages": "write"}
+	promote_run = _run_text(promote)
+	assert promote_run.index('docker push "$image:latest"') < promote_run.index("make_latest=true")
+	assert "--paginate" in _run_text(promote)
+	assert "select(.draft == false and .prerelease == false)" in _run_text(promote)
+	assert "sort -V" in _run_text(promote)
+	assert 'docker push "$image:latest"' not in _run_text(container)
+	action = _action(release, "softprops/action-gh-release@")
+	assert action["with"]["make_latest"] is False
 
 
 def test_github_release_publishes_draft_only_after_assets_are_present():
@@ -243,6 +278,15 @@ def test_docs_index_covers_every_release_note():
 		)
 
 
+def test_unpublished_release_candidates_are_not_install_instructions():
+	for version in ("4.2.15", "4.2.16", "4.2.17"):
+		path = ROOT / "docs" / "release-candidates" / f"{version}.md"
+		content = path.read_text(encoding="utf-8").lower()
+		assert "未发布" in content
+		assert "not a published release" in content
+		assert "uv tool install" not in content
+
+
 def _publish_blocks() -> tuple[str, str]:
 	checklist = (ROOT / "docs/maintainer/release-checklist.md").read_text(encoding="utf-8")
 	section = checklist.split("## 5. Publish\n", 1)[1].split("\n## ", 1)[0]
@@ -265,6 +309,7 @@ def test_checklist_verifies_the_accepted_batch_before_and_after_tagging():
 		'test -z "$remote_tag"',
 		'bash scripts/build_accepted_dist.sh "$tag" "$accepted_dir"',
 		f"{verify} {gates}",
+		'uv run python scripts/release_receipt.py "$tag" --artifacts "$accepted_dir"',
 		'git tag -a "$tag" -m "$tag" "$head"',
 		'test "$(git rev-parse --verify "refs/tags/$tag^{commit}")" = "$head"',
 		f'{verify} --tag "$tag" {gates}',
@@ -283,9 +328,10 @@ def test_checklist_verifies_the_accepted_batch_before_and_after_tagging():
 		("exists", "lookup"),
 		("build", "lookup build"),
 		("preflight", "lookup build preflight"),
-		("target", "lookup build preflight tag"),
-		("tag-check", "lookup build preflight tag tag-check"),
-		("none", "lookup build preflight tag tag-check push"),
+		("receipt", "lookup build preflight receipt"),
+		("target", "lookup build preflight receipt tag"),
+		("tag-check", "lookup build preflight receipt tag tag-check"),
+		("none", "lookup build preflight receipt tag tag-check push"),
 	],
 )
 def test_checklist_stops_before_push_on_failure(tmp_path, fault, expected):
@@ -299,7 +345,9 @@ step() { echo "$1" >&2; test "$fault" != "$1"; }
 mkdir() { :; }
 bash() { step build; }
 uv() {
-	if [[ "$*" == *" --tag "* ]]; then step tag-check; else step preflight; fi
+	if [[ "$*" == *"release_receipt.py"* ]]; then step receipt
+	elif [[ "$*" == *" --tag "* ]]; then step tag-check
+	else step preflight; fi
 }
 git() {
 	case "$1" in

@@ -46,7 +46,7 @@ TTY 下只把 `operator_actions` 渲染到 stderr；`next_actions` 是纯 Agent 
 
 `next_actions` 只放可直接执行的命令；需要调用方补全占位符的模板不会原样进入该字段，信封出口会把它收窄为同一命令路径的 `--help`。`operator_actions` 与 `error.recovery_action` 仍可包含需要人工判断的模板或说明。
 
-**信封与退出码**：每条命令在 stdout 只输出一个七键 JSON 信封；默认 `exit 0` ⇔ `ok=true`、`exit 1` ⇔ `ok=false`。可选全局 `--exit-codes sysexits` 按错误类别返回语义化退出码（77 认证；75 限流/预算/超时/workflow 占用；78 参数/配置；69 风控/平台不支持；70 内部错误；其余 1），供脚本按失败类型分支；信封内容不变。全局选项（`--json`、`--data-dir`、`--platform`、`--cdp-url` 等）必须写在子命令之前，例如 `boss --json search 关键词`；写在子命令后面会返回 `INVALID_PARAM`，并说明该选项是全局的。
+**信封与退出码**：机器模式下每条命令在 stdout 输出一个七键 JSON 信封；`stats` / `export` 的 HTML 与 `digest` 的 Markdown 默认直出是文档化的面向人工例外，显式 `--json` 仍返回信封。默认 `exit 0` ⇔ `ok=true`、`exit 1` ⇔ `ok=false`。可选全局 `--exit-codes sysexits` 按错误类别返回语义化退出码（77 认证；75 限流/预算/超时/workflow 占用；78 参数/配置；69 风控/平台不支持；70 内部错误；其余 1），供脚本按失败类型分支；信封内容不变。全局选项（`--json`、`--data-dir`、`--platform`、`--cdp-url` 等）必须写在子命令之前，例如 `boss --json search 关键词`；写在子命令后面会返回 `INVALID_PARAM`，并说明该选项是全局的。
 
 后端自 **4.0.0** 起使用信封 `schema_version="2.0"`。`command` 从真实 CLI 注册路径生成：点号分层、段内连字符保留、招聘者根为 `hr`（如 `config.get`、`hr.jobs.list`、`ai.analyze-jd`）；`chat-summary` 等单段命令不拆分。wizard 四动作使用 `wizard.run/resume/status/stop`，`hr resume` 分为 `hr.resume.show/exchange`。无法确定动作的失败使用最深 namespace；入口诊断根为 `boss` / `mcp`，均不能用于成功。按完整字符串匹配，不由名字推断读写、权限或重放。旧 3.x 的一对多值不能反向还原操作，需结合请求 argv / tool / action 迁移；详见 [信封 command 迁移契约](maintainer/envelope-command-migration.md)。发行版仍须按自己的信封版本消费，本文不是发布公告。
 
@@ -275,7 +275,7 @@ MCP 的 `boss_crawl_shortlist.selectors` 与 `boss_wizard.requested_steps` 若�
 | `boss hr recommendations --job-id <encJobId>` | 读取推荐牛人完整卡片和首次开聊参数 |
 | `boss hr greet ... --message <话术> --yes` | 建立候选人会话并单次发送首次招呼，不修改已读状态 |
 | `boss hr collect --geek-id <encryptGeekId> --security-id <securityId> --yes` | 收藏推荐牛人详情上的候选人；一次只加入一人。取消收藏和收藏列表还没有核实协议，本命令不做 |
-| `boss hr location <friend_id> --yes` | 向已有会话发送该职位的工作地点卡片；同一会话不重复发送。发送响应内嵌 5xx（`{"code": 500}` / `{"status": 502}` 或数字串形态）、限流（HTTP 429 / 业务码 9）、顶层 `status` / `status_code` 非 2xx 或无法确认的 `code` 不是明确业务失败：保留本地预约并返回不可重试的 `LOCATION_RESULT_UNKNOWN`，指向 `hr chatmsg <friend_id>` 核对，不能跟随「重试」重发；只有明确的非零业务码且状态明确正常（缺失或 2xx）时才释放预约 |
+| `boss hr location <friend_id> --yes` | 向已有会话发送该职位的工作地点卡片；同一会话不重复发送。发送响应内嵌 5xx（`{"code": 500}` / `{"status": 502}` 或数字串形态）、限流（HTTP 429 / 业务码 9）、认证业务码 7 / 37 / HTTP 401、负数或异常超大业务码、顶层 `status` / `status_code` 非 2xx 或无法确认的 `code` 不是明确业务失败：保留本地预约并返回不可重试的 `LOCATION_RESULT_UNKNOWN`，指向 `hr chatmsg <friend_id>` 核对，不能跟随「重试」重发；只有顶层状态缺失或为 2xx，且业务码是明确的合法非零码，或响应显式带有 `request_sent=false` 未发送证据时才释放预约 |
 
 `boss --role recruiter agent history` 从本地 `automation/action-log.jsonl` 按追加顺序倒序返回有限的历史事件，不登录、不请求平台、不改写日志。`--limit` 默认为 50（允许 1–500），`--status` 可按 `AUTO_EXECUTED`、`DRY_RUN`、`STOPPED_BY_SAFETY` 等事件状态筛选。信封 `pagination` 返回 `returned`、`order=desc`、筛选状态和 `has_more`；`has_more` 仅表示读到了额外的匹配事件。`skipped_oversized_lines` 是本次扫描中因单行超过 1 MiB 而跳过的行数，不统计未扫描的行，也无法判断超限行是否匹配筛选条件。该值大于 0 时同时给出人工提示，即使 `has_more=false`，历史也可能不完整。MCP 工具 `boss_agent_history` 使用相同的参数和结果契约。
 
@@ -302,7 +302,7 @@ boss hr collect --geek-id <encryptGeekId> --security-id <securityId> --yes
 
 `greet` 只发送首次招呼，不建立 MQTT 连接、不清理红点。成功返回 `sent=true`；若发送后本地记录失败，错误信封仍在 `error.details.sent=true` 保留已发送事实，不能因此重发。BOSS 外层 `code=0` 也可能返回权益拦截页；CLI 会识别这类业务拒绝，返回 `GREET_LIMIT`、`error.details.sent=false` 和脱敏平台提示，保留拒绝状态以阻止重发。平台可能按职位限制免费沟通人数，不能把调用方配置的日额度当作平台保证。`chat` / `last-messages` 中未知未读数保留为 `null`，不当作零。
 
-`hr location` 向**已经存在**的候选人会话发送该职位的工作地点卡片。它不接受推荐卡片上的 `securityId`：真正发送前先读本次 `friend_detail`，用其中的会话级 `securityId` 和内部 `jobId` 调用 `POST /wapi/zpchat/message/sendJobLocation`（表单字段 `jobId`、`toUserId`、`securityId`），并且只发一次。不加参数时返回 `CONFIRMATION_REQUIRED`；`--dry-run` 只预览、不登录、不请求平台。`boss agent stop` 打开的 `automation/stop.json` 会在任何请求之前拒绝。同一 `friend_id` 已发送过记为 `LOCATION_ALREADY_SENT`；发送结果未确认时保留本地预约并返回 `LOCATION_RESULT_UNKNOWN`，禁止自动重发。成功信封的 `data.sent` 为 `true`，并给出 `job_id` / `job_name`，不回显 `securityId`。
+`hr location` 向**已经存在**的候选人会话发送该职位的工作地点卡片。它不接受推荐卡片上的 `securityId`：真正发送前先读本次 `friend_detail`，用其中的会话级 `securityId` 和内部 `jobId` 调用 `POST /wapi/zpchat/message/sendJobLocation`（表单字段 `jobId`、`toUserId`、`securityId`），并且只发一次。不加参数时返回 `CONFIRMATION_REQUIRED`；`--dry-run` 只预览、不登录、不请求平台。`boss agent stop` 打开的 `automation/stop.json` 会在任何请求之前拒绝。同一 `friend_id` 已发送过记为 `LOCATION_ALREADY_SENT`；发送响应返回认证业务码 7 / 37 / HTTP 401、限流、5xx、负数或异常超大业务码、无法确认的业务码或顶层状态非 2xx 时，保留本地预约并返回不可重试的 `LOCATION_RESULT_UNKNOWN`，禁止自动重发；顶层状态非 2xx 时即使响应显式标注 `request_sent=false` 也保留预约；只有顶层状态正常或缺失且业务码为明确的合法非零码，或顶层状态正常或缺失且响应显式标注 `request_sent=false` 时才释放预约。成功信封的 `data.sent` 为 `true`，并给出 `job_id` / `job_name`，不回显 `securityId`。
 
 ```bash
 boss hr location 10001 --dry-run

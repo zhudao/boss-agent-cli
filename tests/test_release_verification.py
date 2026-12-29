@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import csv
+import hashlib
 import importlib
 import io
 import json
@@ -43,13 +46,59 @@ def metadata(version=VERSION, extra=""):
 	return f"Metadata-Version: 2.3\nName: boss-agent-cli\nVersion: {version}\n{extra}\n".encode()
 
 
-def make_artifacts(directory, *, version=VERSION, package_version=None, member=None, sdist_members=()):
+def make_artifacts(
+	directory,
+	*,
+	version=VERSION,
+	package_version=None,
+	member=None,
+	sdist_members=(),
+	wheel_filename=None,
+	wheel_tags=("py3-none-any",),
+	wheel_files=None,
+	record_algorithm="sha256",
+	record_text=None,
+	record_excluded=(),
+	record_omitted=(),
+	record_hash_overrides=None,
+	record_size_overrides=None,
+	omit_wheel=False,
+	omit_record=False,
+):
 	directory.mkdir(parents=True, exist_ok=True)
-	wheel = directory / f"boss_agent_cli-{version}-py3-none-any.whl"
+	wheel = directory / (wheel_filename or f"boss_agent_cli-{version}-py3-none-any.whl")
+	dist_info = f"boss_agent_cli-{version}.dist-info"
+	files = {f"{dist_info}/METADATA": metadata(package_version or version)}
+	if not omit_wheel:
+		files[f"{dist_info}/WHEEL"] = (
+			"Wheel-Version: 1.0\n"
+			"Generator: test fixture\n"
+			"Root-Is-Purelib: true\n"
+			+ "".join(f"Tag: {tag}\n" for tag in wheel_tags)
+		).encode()
+	if member:
+		files[member] = b"placeholder"
+	files.update(wheel_files or {})
+	record_name = f"{dist_info}/RECORD"
+	if not omit_record and record_text is None:
+		rows = []
+		for name, payload in files.items():
+			if name in record_excluded or name in record_omitted:
+				continue
+			digest = hashlib.new(record_algorithm, payload).digest()
+			encoded = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+			encoded = (record_hash_overrides or {}).get(name, encoded)
+			size = (record_size_overrides or {}).get(name, len(payload))
+			rows.append((name, f"{record_algorithm}={encoded}", str(size)))
+		rows.append((record_name, "", ""))
+		output = io.StringIO(newline="")
+		csv.writer(output, lineterminator="\n").writerows(rows)
+		record_text = output.getvalue().encode()
+	if not omit_record:
+		files[record_name] = record_text.encode() if isinstance(record_text, str) else record_text
 	with zipfile.ZipFile(wheel, "w") as archive:
-		archive.writestr(f"boss_agent_cli-{version}.dist-info/METADATA", metadata(package_version or version))
-		if member:
-			archive.writestr(member, "placeholder")
+		for name, payload in files.items():
+			archive.writestr(name, payload)
 	with tarfile.open(directory / f"boss_agent_cli-{version}.tar.gz", "w:gz") as archive:
 		raw = metadata(package_version or version)
 		info = tarfile.TarInfo(f"boss_agent_cli-{version}/PKG-INFO")
@@ -57,8 +106,12 @@ def make_artifacts(directory, *, version=VERSION, package_version=None, member=N
 		archive.addfile(info, io.BytesIO(raw))
 		for name in sdist_members:
 			member_info = tarfile.TarInfo(name)
-			member_info.size = len(b"placeholder")
-			archive.addfile(member_info, io.BytesIO(b"placeholder"))
+			if name.endswith("/"):
+				member_info.type = tarfile.DIRTYPE
+				archive.addfile(member_info)
+			else:
+				member_info.size = len(b"placeholder")
+				archive.addfile(member_info, io.BytesIO(b"placeholder"))
 	return wheel
 
 
@@ -142,6 +195,9 @@ def test_bad_artifacts_are_rejected(verifier, tmp_path, kind):
 		"/absolute",
 		"C:\\outside",
 		"C:/outside",
+		"./C:/outside",
+		"boss_agent_cli//private.py",
+		"boss_agent_cli/./private.py",
 		"boss_agent_cli/bridge/client.py",
 		"extension/manifest.json",
 		"CLAUDE.md",
@@ -339,6 +395,7 @@ def test_artifact_check_reads_the_tracked_file_list(verifier, tmp_path, monkeypa
 	result = verifier.check_artifacts(tmp_path, VERSION, root=tmp_path, timeout=3)
 	assert result["files"]
 	assert result["sdist_completeness"]["ok"] is True
+	assert result["wheel_completeness"]["ok"] is True
 
 
 def test_archive_links_and_wrong_sdist_root_are_rejected(verifier):
@@ -346,6 +403,268 @@ def test_archive_links_and_wrong_sdist_root_are_rejected(verifier):
 		verifier.check_member("package/file", VERSION, sdist=True)
 	with pytest.raises(verifier.VerificationError):
 		verifier.check_member("package/file", VERSION, sdist=False, link=True)
+
+
+def test_tracked_members_allows_wheel_data_files(verifier):
+	verifier.check_tracked_members(
+		[
+			"boss_agent_cli/__init__.py",
+			f"boss_agent_cli-{VERSION}.data/scripts/boss",
+			f"boss_agent_cli-{VERSION}.dist-info/WHEEL",
+		],
+		{"src/boss_agent_cli/__init__.py"},
+		version=VERSION,
+	)
+
+
+def test_wheel_completeness_rejects_missing_runtime_module(verifier):
+	tracked = {
+		"src/boss_agent_cli/__init__.py",
+		"src/boss_agent_cli/commands/export.py",
+		"README.md",
+	}
+	with pytest.raises(verifier.VerificationError, match="commands/export.py"):
+		verifier.check_wheel_completeness(
+			[sdist_members("src/boss_agent_cli/__init__.py")[0]],
+			tracked,
+			version=VERSION,
+		)
+
+
+def test_wheel_completeness_rejects_missing_package_resources(verifier):
+	tracked = {
+		"src/boss_agent_cli/__init__.py",
+		"src/boss_agent_cli/api/boss.yaml",
+		"src/boss_agent_cli/api/recruiter.yaml",
+		"src/boss_agent_cli/py.typed",
+	}
+	with pytest.raises(verifier.VerificationError, match="api/boss.yaml"):
+		verifier.check_wheel_completeness(["boss_agent_cli/__init__.py"], tracked, version=VERSION)
+
+
+def test_wheel_member_paths_ignore_wrong_src_layout(verifier):
+	assert verifier._wheel_member_paths(["src/boss_agent_cli/__init__.py"]) == set()
+	with pytest.raises(verifier.VerificationError, match="wheel 顶层成员布局"):
+		verifier.check_wheel_layout("src/boss_agent_cli/__init__.py", VERSION)
+
+
+def test_artifact_check_rejects_wrong_src_wheel_layout(verifier, tmp_path):
+	make_artifacts(tmp_path, member="src/boss_agent_cli/__init__.py")
+	with pytest.raises(verifier.VerificationError, match="wheel 顶层成员布局"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+@pytest.mark.parametrize(
+	("filename", "tags"),
+	[
+		("boss_agent_cli-1.2.3-1abc-py3-none-any.whl", ("py3-none-any",)),
+		("boss_agent_cli-1.2.3-py2.py3-none-any.whl", ("py2-none-any", "py3-none-any")),
+		("boss_agent_cli-1.2.3-py2.py3-none-any.whl", ("py2.py3-none-any",)),
+	],
+)
+def test_wheel_accepts_build_and_compressed_tags(verifier, tmp_path, filename, tags):
+	make_artifacts(tmp_path, wheel_filename=filename, wheel_tags=tags)
+	verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_wheel_accepts_sha512_record_and_unlisted_signature_sidecar(verifier, tmp_path):
+	make_artifacts(
+		tmp_path,
+		record_algorithm="sha512",
+		wheel_files={f"boss_agent_cli-{VERSION}.dist-info/RECORD.jws": b"signature"},
+		record_excluded=(f"boss_agent_cli-{VERSION}.dist-info/RECORD.jws",),
+	)
+	verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_wheel_validator_accepts_absolute_archive_path(verifier, tmp_path):
+	wheel = make_artifacts(tmp_path)
+	with zipfile.ZipFile(wheel) as archive:
+		verifier.validate_wheel_archive(archive, str(wheel), VERSION, allow_data=False)
+
+
+@pytest.mark.parametrize(
+	("filename", "tags"),
+	[
+		("boss_agent_cli-1.2.3-any.whl", ("py3-none-any",)),
+		("boss_agent_cli-1.2.3-py3-none-any.whl", ("py2-none-any",)),
+		("boss_agent_cli-1.2.3-bad0-py3-none-any.whl", ("py3-none-any",)),
+	],
+)
+def test_wheel_rejects_invalid_filename_or_tag_mismatch(verifier, tmp_path, filename, tags):
+	make_artifacts(tmp_path, wheel_filename=filename, wheel_tags=tags)
+	with pytest.raises(verifier.VerificationError):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+@pytest.mark.parametrize(
+	"control_name",
+	["WHEEL", "RECORD"],
+)
+def test_wheel_requires_unique_control_files(verifier, tmp_path, control_name):
+	wheel = make_artifacts(tmp_path)
+	dist_info = f"boss_agent_cli-{VERSION}.dist-info"
+	with zipfile.ZipFile(wheel, "a") as archive:
+		archive.writestr(f"{dist_info}/{control_name}.extra", b"extra")
+		archive.writestr(f"{dist_info}/{control_name}", b"duplicate")
+	with pytest.raises(verifier.VerificationError):
+		verifier.check_artifacts(tmp_path, VERSION)
+	make_artifacts(tmp_path, omit_wheel=control_name == "WHEEL", omit_record=control_name == "RECORD")
+	with pytest.raises(verifier.VerificationError):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+@pytest.mark.parametrize("override", ["hash", "size"])
+def test_wheel_rejects_record_digest_or_size_mismatch(verifier, tmp_path, override):
+	arguments = {}
+	if override == "hash":
+		arguments["record_hash_overrides"] = {"boss_agent_cli/__init__.py": "YWJj"}
+	else:
+		arguments["record_size_overrides"] = {"boss_agent_cli/__init__.py": 999}
+	make_artifacts(tmp_path, member="boss_agent_cli/__init__.py", **arguments)
+	with pytest.raises(verifier.VerificationError, match="RECORD"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_wheel_rejects_record_missing_packaged_member(verifier, tmp_path):
+	make_artifacts(
+		tmp_path,
+		member="boss_agent_cli/__init__.py",
+		record_omitted=("boss_agent_cli/__init__.py",),
+	)
+	with pytest.raises(verifier.VerificationError, match="RECORD 缺少成员"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+@pytest.mark.parametrize(
+	"record_text",
+	[
+		"boss_agent_cli/__init__.py,sha256=bad,11\n",
+		"boss_agent_cli/__init__.py,sha256=invalid=,11\n",
+		"boss_agent_cli/__init__.py,md5=YWJj,11\n",
+		"boss_agent_cli/__init__.py,sha256=YWJj,999\n",
+		"boss_agent_cli/__init__.py,sha256=YWJj\n",
+		"../escape,sha256=YWJj,1\n",
+	],
+)
+def test_wheel_rejects_malformed_record_rows(verifier, tmp_path, record_text):
+	make_artifacts(tmp_path, record_text=record_text)
+	with pytest.raises(verifier.VerificationError):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_wheel_rejects_record_missing_member_or_duplicate_row(verifier, tmp_path):
+	make_artifacts(tmp_path, record_text="")
+	with pytest.raises(verifier.VerificationError, match="RECORD"):
+		verifier.check_artifacts(tmp_path, VERSION)
+	make_artifacts(
+		tmp_path,
+		record_text=(
+			"boss_agent_cli/duplicate.py,sha256=YWJj,1\n"
+			"boss_agent_cli/duplicate.py,sha256=YWJj,1\n"
+		),
+	)
+	with pytest.raises(verifier.VerificationError):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_duplicate_wheel_member_is_rejected(verifier, tmp_path):
+	wheel = make_artifacts(tmp_path, member="boss_agent_cli/__init__.py")
+	with zipfile.ZipFile(wheel, "a") as archive:
+		archive.writestr("boss_agent_cli/__init__.py", "shadowed")
+	with pytest.raises(verifier.VerificationError, match="重复成员"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+@pytest.mark.parametrize(
+	"alias",
+	["./boss_agent_cli/__init__.py", "boss_agent_cli//__init__.py", "boss_agent_cli/./__init__.py"],
+)
+def test_noncanonical_wheel_member_alias_is_rejected(verifier, tmp_path, alias):
+	make_artifacts(tmp_path, member=alias)
+	with pytest.raises(verifier.VerificationError, match="非规范归档路径"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_duplicate_sdist_member_is_rejected(verifier, tmp_path):
+	make_artifacts(tmp_path, sdist_members=[f"boss_agent_cli-{VERSION}/README.md"])
+	sdist = tmp_path / f"boss_agent_cli-{VERSION}.tar.gz"
+	with tarfile.open(sdist) as source:
+		members = [(member, source.extractfile(member).read() if member.isfile() else None) for member in source.getmembers()]
+	with tarfile.open(sdist, "w:gz") as archive:
+		for member, payload in members:
+			if payload is None:
+				archive.addfile(member)
+			else:
+				archive.addfile(member, io.BytesIO(payload))
+		info = tarfile.TarInfo(f"boss_agent_cli-{VERSION}/README.md")
+		info.size = len(b"shadowed")
+		archive.addfile(info, io.BytesIO(b"shadowed"))
+	with pytest.raises(verifier.VerificationError, match="重复成员"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_noncanonical_sdist_member_alias_is_rejected(verifier, tmp_path):
+	make_artifacts(tmp_path, sdist_members=[f"boss_agent_cli-{VERSION}/./README.md"])
+	with pytest.raises(verifier.VerificationError, match="非规范归档路径"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_sdist_directory_members_are_not_tracked_files(verifier, tmp_path, monkeypatch):
+	make_artifacts(tmp_path, sdist_members=[f"boss_agent_cli-{VERSION}/src/"])
+	monkeypatch.setattr(verifier, "tracked_files", lambda root, *, timeout: set())
+	result = verifier.check_artifacts(tmp_path, VERSION, root=tmp_path)
+	assert result["sdist_completeness"]["sdist_file_count"] == 1
+
+
+def test_sdist_directory_cannot_satisfy_tracked_file(verifier, tmp_path, monkeypatch):
+	make_artifacts(tmp_path, sdist_members=[f"boss_agent_cli-{VERSION}/README.md/"])
+	monkeypatch.setattr(verifier, "tracked_files", lambda root, *, timeout: {"README.md"})
+	with pytest.raises(verifier.VerificationError, match="README.md"):
+		verifier.check_artifacts(tmp_path, VERSION, root=tmp_path)
+
+
+def test_sdist_rejects_sparse_member(verifier, tmp_path):
+	make_artifacts(tmp_path)
+	sdist = tmp_path / f"boss_agent_cli-{VERSION}.tar.gz"
+	with tarfile.open(sdist) as source:
+		members = [(item, source.extractfile(item).read() if item.isfile() else None) for item in source.getmembers()]
+	with tarfile.open(sdist, "w:gz") as archive:
+		for item, data in members:
+			archive.addfile(item, io.BytesIO(data) if data is not None else None)
+		item = tarfile.TarInfo(f"boss_agent_cli-{VERSION}/sparse.bin")
+		item.type = tarfile.GNUTYPE_SPARSE
+		item.size = 0
+		archive.addfile(item, io.BytesIO())
+	with pytest.raises(verifier.VerificationError, match="类型或路径"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_sdist_rejects_regular_file_with_trailing_slash(verifier, tmp_path):
+	make_artifacts(tmp_path)
+	sdist = tmp_path / f"boss_agent_cli-{VERSION}.tar.gz"
+	with tarfile.open(sdist) as source:
+		members = [(item, source.extractfile(item).read() if item.isfile() else None) for item in source.getmembers()]
+	with tarfile.open(sdist, "w:gz") as archive:
+		for item, data in members:
+			archive.addfile(item, io.BytesIO(data) if data is not None else None)
+		item = tarfile.TarInfo(f"boss_agent_cli-{VERSION}/smuggled/")
+		item.type = tarfile.REGTYPE
+		item.size = len(b"payload")
+		archive.addfile(item, io.BytesIO(b"payload"))
+	with pytest.raises(verifier.VerificationError, match="类型或路径"):
+		verifier.check_artifacts(tmp_path, VERSION)
+
+
+def test_wheel_crc_detects_non_metadata_corruption(verifier, tmp_path):
+	wheel = make_artifacts(tmp_path, member="boss_agent_cli/__init__.py")
+	with zipfile.ZipFile(wheel) as archive:
+		info = archive.getinfo("boss_agent_cli/__init__.py")
+	with wheel.open("r+b") as stream:
+		stream.seek(info.header_offset + 30 + len(info.filename.encode()))
+		stream.write(b"X")
+	with pytest.raises(verifier.VerificationError, match="CRC|读取失败"):
+		verifier.check_artifacts(tmp_path, VERSION)
 
 
 def test_removed_extra_and_duplicate_version_are_rejected(verifier):
@@ -928,6 +1247,12 @@ def test_capture_output_allows_dot_capture_and_temp(capture_module, monkeypatch,
 	assert capture_module._validate_output_path(str(temp_output)) == temp_output.resolve()
 
 
+def test_capture_output_allows_real_system_temp_root(capture_module):
+	"""macOS 的 /var 是指向 /private/var 的系统链接，真实 temp 根不能被误拒。"""
+	temp_output = Path(capture_module.tempfile.gettempdir()) / "capture-test.json"
+	assert capture_module._validate_output_path(str(temp_output)) == temp_output.resolve()
+
+
 def test_capture_output_rejects_tracked_path(capture_module, monkeypatch, tmp_path):
 	_fake_system_temp(monkeypatch, capture_module, tmp_path)
 	repo = _git_repository(tmp_path)
@@ -944,12 +1269,15 @@ def test_capture_output_allows_gitignored_path(capture_module, monkeypatch, tmp_
 	assert capture_module._validate_output_path("identity.json") == (repo / "identity.json").resolve()
 
 
-def test_capture_writes_private_file_mode(capture_module, monkeypatch, tmp_path):
+@pytest.mark.parametrize("dir_fd_supported", [True, False])
+def test_capture_writes_private_file_mode(capture_module, monkeypatch, tmp_path, dir_fd_supported):
 	"""抓包产物含完整 Cookie/响应体，必须只允许属主读写。"""
 	import sys
 
 	_fake_system_temp(monkeypatch, capture_module, tmp_path)
 	monkeypatch.chdir(tmp_path)
+	if not dir_fd_supported:
+		monkeypatch.setattr(capture_module.os, "supports_dir_fd", set())
 	target = tmp_path / ".capture" / "request-identity.json"
 	monkeypatch.setattr(
 		capture_module,
@@ -959,3 +1287,168 @@ def test_capture_writes_private_file_mode(capture_module, monkeypatch, tmp_path)
 	monkeypatch.setattr(sys, "argv", ["capture_request_identity.py", "--output", str(target)])
 	assert capture_module.main([]) == 0
 	assert (target.stat().st_mode & 0o777) == 0o600
+
+
+def test_capture_rejects_symlink_replaced_after_validation(capture_module, monkeypatch, tmp_path):
+	"""预检通过后、写入前被替换为符号链接，也不能覆盖或 chmod 外部文件。"""
+	import sys
+
+	_fake_system_temp(monkeypatch, capture_module, tmp_path)
+	monkeypatch.chdir(tmp_path)
+	output_dir = tmp_path / ".capture"
+	output_dir.mkdir()
+	target = output_dir / "request-identity.json"
+	outside = tmp_path / "outside.txt"
+	outside.write_text("keep-me", encoding="utf-8")
+	outside.chmod(0o644)
+
+	def replace_after_capture(**kwargs):
+		target.symlink_to(outside)
+		return {"record_count": 0, "records": [], "final_url": "https://example.com/"}
+
+	monkeypatch.setattr(capture_module, "_capture", replace_after_capture)
+	monkeypatch.setattr(sys, "argv", ["capture_request_identity.py", "--output", str(target)])
+	assert capture_module.main([]) == 2
+	assert outside.read_text(encoding="utf-8") == "keep-me"
+	assert (outside.stat().st_mode & 0o777) == 0o644
+
+
+@pytest.mark.parametrize("dir_fd_supported", [True, False])
+def test_capture_rejects_symlink_replaced_during_write_and_cleans_temp(
+	capture_module, monkeypatch, tmp_path, dir_fd_supported
+):
+	"""写入临时文件期间目标被替换为符号链接：拒绝提交并清理临时文件。"""
+	import sys
+
+	_fake_system_temp(monkeypatch, capture_module, tmp_path)
+	monkeypatch.chdir(tmp_path)
+	if not dir_fd_supported:
+		monkeypatch.setattr(capture_module.os, "supports_dir_fd", set())
+	output_dir = tmp_path / ".capture"
+	output_dir.mkdir()
+	target = output_dir / "request-identity.json"
+	outside = tmp_path / "outside.txt"
+	outside.write_text("keep-me", encoding="utf-8")
+	outside.chmod(0o644)
+
+	real_validate = capture_module._validate_write_target
+	validations = 0
+
+	def swap_after_first_validation(path):
+		nonlocal validations
+		validations += 1
+		validated = real_validate(path)
+		if validations == 3:
+			target.symlink_to(outside)
+		return validated
+
+	monkeypatch.setattr(capture_module, "_validate_write_target", swap_after_first_validation)
+	monkeypatch.setattr(
+		capture_module,
+		"_capture",
+		lambda **kwargs: {"record_count": 1, "records": [], "final_url": "https://example.com/"},
+	)
+	monkeypatch.setattr(sys, "argv", ["capture_request_identity.py", "--output", str(target)])
+	assert capture_module.main([]) == 2
+	assert outside.read_text(encoding="utf-8") == "keep-me"
+	assert (outside.stat().st_mode & 0o777) == 0o644
+	assert list(output_dir.iterdir()) == [target]
+	assert target.is_symlink()
+
+
+def test_capture_atomic_replace_does_not_follow_symlink_created_before_replace(
+	capture_module, monkeypatch, tmp_path
+):
+	"""校验后、替换前才出现的符号链接只会被替换自身，绝不写到外部目标。"""
+	import sys
+
+	_fake_system_temp(monkeypatch, capture_module, tmp_path)
+	monkeypatch.chdir(tmp_path)
+	output_dir = tmp_path / ".capture"
+	output_dir.mkdir()
+	target = output_dir / "request-identity.json"
+	outside = tmp_path / "outside.txt"
+	outside.write_text("keep-me", encoding="utf-8")
+	outside.chmod(0o644)
+
+	real_replace = capture_module.os.replace
+
+	def swap_before_replace(src, dst, **kwargs):
+		if not target.exists() and not target.is_symlink():
+			target.symlink_to(outside)
+		return real_replace(src, dst, **kwargs)
+
+	monkeypatch.setattr(capture_module.os, "replace", swap_before_replace)
+	monkeypatch.setattr(
+		capture_module,
+		"_capture",
+		lambda **kwargs: {"record_count": 0, "records": [], "final_url": "https://example.com/"},
+	)
+	monkeypatch.setattr(sys, "argv", ["capture_request_identity.py", "--output", str(target)])
+	assert capture_module.main([]) == 0
+	assert not target.is_symlink()
+	assert (target.stat().st_mode & 0o777) == 0o600
+	assert json.loads(target.read_text(encoding="utf-8"))["final_url"] == "https://example.com/"
+	assert outside.read_text(encoding="utf-8") == "keep-me"
+	assert (outside.stat().st_mode & 0o777) == 0o644
+	assert list(output_dir.iterdir()) == [target]
+
+
+def test_capture_rejects_existing_symlink_target(capture_module, monkeypatch, tmp_path):
+	"""目标本身是符号链接时必须在抓包和写入前拒绝。"""
+	_fake_system_temp(monkeypatch, capture_module, tmp_path)
+	monkeypatch.chdir(tmp_path)
+	output_dir = tmp_path / ".capture"
+	output_dir.mkdir()
+	outside = tmp_path / "outside.txt"
+	outside.write_text("keep-me", encoding="utf-8")
+	target = output_dir / "request-identity.json"
+	target.symlink_to(outside)
+
+	with pytest.raises(capture_module.OutputPathRejected):
+		capture_module._validate_output_path(str(target))
+	assert outside.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_capture_rejects_symlinked_parent_directory(capture_module, monkeypatch, tmp_path):
+	"""父目录为符号链接时不得把报告写到链接目标。"""
+	_fake_system_temp(monkeypatch, capture_module, tmp_path)
+	monkeypatch.chdir(tmp_path)
+	real = tmp_path / "real-capture"
+	real.mkdir()
+	link = tmp_path / ".capture"
+	link.symlink_to(real, target_is_directory=True)
+	with pytest.raises(capture_module.OutputPathRejected):
+		capture_module._validate_output_path(str(link / "request-identity.json"))
+	assert list(real.iterdir()) == []
+
+
+def test_capture_rejects_symlinked_parent_inside_allowed_root(
+	capture_module, monkeypatch, tmp_path
+):
+	"""即使链接目标仍在 .capture 内，父目录是符号链接也必须拒绝。"""
+	_fake_system_temp(monkeypatch, capture_module, tmp_path)
+	monkeypatch.chdir(tmp_path)
+	output_dir = tmp_path / ".capture"
+	real = output_dir / "real"
+	real.mkdir(parents=True)
+	link = output_dir / "nested"
+	link.symlink_to(real, target_is_directory=True)
+	with pytest.raises(capture_module.OutputPathRejected):
+		capture_module._validate_output_path(str(link / "request-identity.json"))
+	assert list(real.iterdir()) == []
+
+
+def test_capture_rejects_symlinked_temp_parent_inside_allowed_root(
+	capture_module, monkeypatch, tmp_path
+):
+	"""系统临时目录内部的父目录符号链接同样必须拒绝。"""
+	sys_temp = _fake_system_temp(monkeypatch, capture_module, tmp_path)
+	monkeypatch.chdir(tmp_path)
+	real = sys_temp / "real"
+	real.mkdir()
+	link = sys_temp / "nested"
+	link.symlink_to(real, target_is_directory=True)
+	with pytest.raises(capture_module.OutputPathRejected):
+		capture_module._validate_output_path(str(link / "request-identity.json"))
+	assert list(real.iterdir()) == []

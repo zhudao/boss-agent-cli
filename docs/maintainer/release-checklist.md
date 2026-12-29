@@ -90,7 +90,7 @@ for feature batches and major versions for breaking changes.
 - GitHub Pages 站点（`demo/index.html` 的版本链接与指标、`demo/llms.txt` 的版本与计数）已同步；`tests/test_agent_docs.py` 会校验（`demo/keynote-animation` 等发布素材是历史版本，不随发版修改）。
 - `ROADMAP.md` / `ROADMAP.en.md` 只记录方向与里程碑，发版时无需改动；`tests/test_agent_docs.py` 会断言它们链接到 `CHANGELOG.md` 与 GitHub Releases，且不重新长出逐版本列表。
 - `server.json` 的 `version` 与 OCI package identifier 已更新到本次版本；`tests/test_mcp_registry_manifest.py` 会对照 `__version__` 校验，漏改会失败。
-- 发版后确认 GHCR 镜像可匿名拉取（`v3.9.69` 实测公开；若某次推送后变为私有，在 GitHub Packages 的包设置里设为 public，再重跑失败的 `registry` job）；PyPI 项目侧注册 `release.yml` 的 trusted publisher 后，新版本应显示 Attestations，届时可移除 `PYPI_API_TOKEN` secret。
+- 发版后确认本次版本的 GHCR 镜像可匿名拉取；若某次推送后变为私有，在 GitHub Packages 的包设置里设为 public，再重跑失败的 `registry` job。PyPI 项目侧注册 `release.yml` 的 trusted publisher 后，新版本应显示 Attestations，届时可移除 `PYPI_API_TOKEN` secret。
 
 ### Independent artifact acceptance
 
@@ -205,6 +205,8 @@ accepted_dir="$PWD/dist/accepted-$tag"
 test ! -e "$accepted_dir"
 bash scripts/build_accepted_dist.sh "$tag" "$accepted_dir"
 uv run python scripts/verify_release.py --artifacts "$accepted_dir" --require-clean --require-master --json
+# Recheck the independently accepted SHA-256 receipt before consuming the tag.
+uv run python scripts/release_receipt.py "$tag" --artifacts "$accepted_dir"
 git tag -a "$tag" -m "$tag" "$head"
 test "$(git rev-parse --verify "refs/tags/$tag^{commit}")" = "$head"
 uv run python scripts/verify_release.py --artifacts "$accepted_dir" --tag "$tag" --require-clean --require-master --json
@@ -214,6 +216,11 @@ git push origin "refs/tags/$tag"
 The tag workflow runs the preflight gates and builds the accepted artifacts first.
 Stable tags then publish to PyPI and push the versioned GHCR image in parallel;
 only after both channels succeed does the workflow create the public GitHub Release.
+The separate promote-latest job serializes stable-pointer updates and scans all
+published stable releases before selecting the greatest semantic version. This keeps
+every tag run independent while preventing a slower older run from moving GHCR or
+GitHub Release latest backwards; a surviving queued promotion can catch up to the
+highest release already published.
 A failed PyPI or GHCR run leaves no Release page advertising an unavailable install
 path. The Release is first created as a draft, both accepted distribution assets are
 uploaded, and a final explicit step publishes the draft; a rerun never exposes a
@@ -257,6 +264,7 @@ paths that break on the Release page.
 - Confirm the release body contains `docs/releases/<version>.md` followed by the generated PR list.
 - Confirm repository links in the release body use the `blob/v<version>/` prefix and resolve.
 - Confirm PyPI shows the new version.
+- Confirm GHCR latest and GitHub Release latest point to the highest published stable version.
 - Confirm the GitHub Release and PyPI badges only advance after the stable channels finish; a prerelease must not update the PyPI version/download badges or GHCR `latest`.
 - Confirm `uv tool install --upgrade boss-agent-cli` can install the release.
 - Verify the published version in a fresh temporary environment (replace `X.Y.Z`):

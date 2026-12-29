@@ -6,11 +6,17 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
+import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import ModuleType
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -238,6 +244,28 @@ def test_changed_files_with_base_uses_merge_base(tmp_path: Path) -> None:
 	assert "docs/a.md" in changed
 
 
+def test_changed_files_includes_both_committed_rename_paths(tmp_path: Path) -> None:
+	"""已提交重命名同时命中新旧路径，避免旧路径对应的门禁被漏掉。"""
+	module = _load_module()
+	repo = _repo(tmp_path)
+	package = tmp_path / "src" / "boss_agent_cli"
+	package.mkdir(parents=True)
+	old_path = package / "output.py"
+	new_path = tmp_path / "archive" / "output-old.py"
+	old_path.write_text("stable content\n", encoding="utf-8")
+	_git(repo, "add", "src/boss_agent_cli/output.py")
+	_git(repo, "commit", "-q", "-m", "add output")
+	base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+	new_path.parent.mkdir()
+	_git(repo, "mv", "src/boss_agent_cli/output.py", "archive/output-old.py")
+	_git(repo, "commit", "-q", "-m", "rename output")
+
+	changed = module.changed_files(repo, base=base, include_untracked=False)
+
+	assert set(changed) == {"src/boss_agent_cli/output.py", "archive/output-old.py"}
+	assert "contract" in module.match_rules(changed)
+
+
 def test_main_no_changes_returns_zero(tmp_path: Path, capsys) -> None:
 	"""无改动面时直接返回 0，什么都不跑。"""
 	module = _load_module()
@@ -374,11 +402,12 @@ def test_parse_status_z_handles_all_porcelain_shapes() -> None:
 	assert paths == {
 		"src/output.py",
 		"new.py",
+		"old.py",
 		"docs/new.md",
 		"dir with space/x.md",
 	}
-	# 旧路径（重命名源）不应出现在结果里。
-	assert "old.py" not in paths
+	# 旧路径（重命名源）也必须出现在结果里，以便命中源文件对应门禁。
+	assert "old.py" in paths
 
 
 def _receipt_repo(tmp_path: Path, version: str, receipt_tag: str) -> Path:
@@ -439,7 +468,7 @@ def test_receipt_check_passes_file_with_one_path_per_line(
 	_bare_command(module, captured)
 
 	watched: dict = {}
-	real_run = module.subprocess.run
+	real_run = module._run_subprocess
 
 	def spy_run(argv, *args, **kwargs):  # noqa: ANN001 - 测试替身
 		argv = tuple(argv)
@@ -451,7 +480,7 @@ def test_receipt_check_passes_file_with_one_path_per_line(
 			watched["content"] = Path(argv[idx + 1]).read_text(encoding="utf-8")
 		return real_run(argv, *args, **kwargs)
 
-	monkeypatch.setattr(module.subprocess, "run", spy_run)
+	monkeypatch.setattr(module, "_run_subprocess", spy_run)
 	check = module.Check(label="receipt", kind="receipt")
 	ok, _out, _err = module.run_check(check, repo, None)
 	assert ok
@@ -464,6 +493,213 @@ def test_receipt_check_passes_file_with_one_path_per_line(
 	assert value == watched["listing"]
 	lines = [line for line in watched["content"].splitlines() if line.strip()]
 	assert lines == ["release-receipts/v4.2.8.toml"]
+
+
+def test_run_check_times_out_and_reports_diagnostic(tmp_path: Path, monkeypatch) -> None:
+	"""检查命令超时后应失败并返回可诊断错误，不能无限挂起。"""
+	module = _load_module()
+	monkeypatch.setenv("BOSS_CHECK_CHANGED_TIMEOUT", "0.1")
+	result = module._run_subprocess(
+		(sys.executable, "-c", "import time; time.sleep(30)"),
+		cwd=tmp_path,
+	)
+	assert result.timed_out
+	assert "超时" in result.stderr
+
+
+def test_run_check_times_out_through_check_entry(tmp_path: Path, monkeypatch) -> None:
+	"""run_check 入口捕获超时并返回失败，不把超时当成功。"""
+	module = _load_module()
+	monkeypatch.setenv("BOSS_CHECK_CHANGED_TIMEOUT", "0.1")
+	monkeypatch.setattr(module, "_resolve_command", lambda argv: (sys.executable, "-c", "import time; time.sleep(30)"))
+	ok, _out, err = module.run_check(
+		module.Check(label="slow", kind="pytest", argv=("tests/fake.py",)),
+		tmp_path,
+		None,
+	)
+	assert not ok
+	assert "命令超时" in err
+
+
+def test_run_check_timeout_cleans_process_group(tmp_path: Path, monkeypatch) -> None:
+	"""超时应终止子进程树，避免后代继续占用管道。"""
+	module = _load_module()
+	terminated: list[subprocess.Popen[bytes]] = []
+	real_terminate = module._terminate_process_tree
+
+	def terminate(target: subprocess.Popen[bytes]) -> None:
+		terminated.append(target)
+		real_terminate(target)
+
+	monkeypatch.setattr(module, "_terminate_process_tree", terminate)
+	monkeypatch.setenv("BOSS_CHECK_CHANGED_TIMEOUT", "0.05")
+	result = module._run_subprocess(
+		(sys.executable, "-c", "import time; time.sleep(30)"),
+		cwd=tmp_path,
+	)
+	assert result.timed_out
+	assert len(terminated) == 1
+	assert terminated[0].poll() is not None
+
+
+def test_run_subprocess_rejects_nonpositive_timeout() -> None:
+	"""显式传入的非法 timeout 应拒绝，而不是退化成无界等待。"""
+	module = _load_module()
+	with pytest.raises(argparse.ArgumentTypeError):
+		module._positive_timeout("0")
+	with pytest.raises(argparse.ArgumentTypeError):
+		module._positive_timeout("nan")
+
+
+def test_run_subprocess_rejects_invalid_env_timeout(tmp_path: Path, monkeypatch) -> None:
+	"""非法环境变量必须显式报错，不能静默回退到默认值或无界等待。"""
+	module = _load_module()
+	monkeypatch.setenv(module._CHECK_TIMEOUT_ENV, "0")
+	result = module._run_subprocess((sys.executable, "-c", "pass"), cwd=tmp_path)
+	assert result.returncode == 2
+	assert result.timed_out is False
+	assert module._CHECK_TIMEOUT_ENV in result.stderr
+	assert "有限正数" in result.stderr
+
+
+def test_run_subprocess_enforces_output_limit(tmp_path: Path) -> None:
+	"""输出超过上限时应停止进程树、保留末尾诊断并标记截断，而不是耗尽内存。"""
+	module = _load_module()
+	result = module._run_subprocess(
+		(sys.executable, "-c", "import sys; sys.stdout.write('x' * 20000); sys.stdout.flush()"),
+		cwd=tmp_path,
+		timeout=10,
+		output_limit=256,
+	)
+	assert result.output_truncated is True
+	assert len(result.stdout) <= 256
+	assert result.stdout.endswith("x" * 32)
+	assert "输出超过 256 字节上限" in result.stderr
+	ok, _out, _err = module._result_tuple(result)
+	assert ok is False
+
+
+def test_run_check_fails_when_output_exceeds_limit(tmp_path: Path, monkeypatch) -> None:
+	"""run_check 入口在输出超限时必须判失败并给出可诊断错误。"""
+	module = _load_module()
+	monkeypatch.setattr(module, "_OUTPUT_LIMIT_BYTES", 128)
+	monkeypatch.setattr(
+		module,
+		"_resolve_command",
+		lambda argv: (sys.executable, "-c", "print('y' * 4096)"),
+	)
+	ok, out, err = module.run_check(
+		module.Check(label="noisy", kind="pytest", argv=("tests/fake.py",)),
+		tmp_path,
+		None,
+	)
+	assert ok is False
+	assert len(out) <= 128
+	assert "输出超过" in err
+
+
+def test_run_subprocess_reaps_descendant_holding_pipe(tmp_path: Path, monkeypatch) -> None:
+	"""父进程正常退出但读取线程仍被后代阻塞时，应回收进程树并关闭输出流。"""
+	module = _load_module()
+	process = subprocess.Popen((sys.executable, "-c", "pass"))
+	process.wait(timeout=5)
+	release_readers = threading.Event()
+
+	class StuckReader:
+		def __init__(self) -> None:
+			self.closed = False
+
+		def __enter__(self) -> "StuckReader":
+			return self
+
+		def __exit__(self, *_args: object) -> None:
+			self.close()
+
+		def read(self, _size: int = -1) -> bytes:
+			release_readers.wait(timeout=5)
+			return b""
+
+		def close(self) -> None:
+			self.closed = True
+
+	stdout_reader = StuckReader()
+	stderr_reader = StuckReader()
+	process.stdout = stdout_reader
+	process.stderr = stderr_reader
+	terminated: list[subprocess.Popen[bytes]] = []
+
+	def terminate(target: subprocess.Popen[bytes]) -> None:
+		terminated.append(target)
+		release_readers.set()
+
+	monkeypatch.setattr(module.subprocess, "Popen", lambda *args, **kwargs: process)
+	monkeypatch.setattr(module, "_terminate_process_tree", terminate)
+	monkeypatch.setattr(module, "_NORMAL_DRAIN_SECONDS", 0.05)
+	monkeypatch.setattr(module, "_DRAIN_GRACE_SECONDS", 0.2)
+	started = time.monotonic()
+	try:
+		result = module._run_subprocess(
+			(sys.executable, "-c", "pass"),
+			cwd=tmp_path,
+			timeout=10,
+		)
+	finally:
+		release_readers.set()
+	elapsed = time.monotonic() - started
+	assert result.returncode == process.returncode
+	assert result.timed_out is False
+	assert elapsed < 2
+	assert terminated == [process]
+	assert stdout_reader.closed
+	assert stderr_reader.closed
+
+
+def test_run_subprocess_cleans_up_when_reader_thread_start_fails(
+	tmp_path: Path, monkeypatch
+) -> None:
+	"""任一读取线程启动失败时，已启动的线程与子进程仍要被回收，不留下孤儿进程。"""
+	module = _load_module()
+	original_start = module.threading.Thread.start
+	started: list[object] = []
+
+	def fail_second_thread_start(thread):  # noqa: ANN001 - 测试替身
+		if started:
+			raise RuntimeError("synthetic thread start failure")
+		started.append(thread)
+		original_start(thread)
+
+	monkeypatch.setattr(module.threading.Thread, "start", fail_second_thread_start)
+	elapsed_started = time.monotonic()
+	result = module._run_subprocess(
+		(sys.executable, "-c", "import time; time.sleep(30)"),
+		cwd=tmp_path,
+		timeout=10,
+	)
+	elapsed = time.monotonic() - elapsed_started
+	assert result.returncode != 0
+	assert "无法启动输出读取线程" in result.stderr
+	assert elapsed < 4
+
+
+def test_main_passes_timeout_without_mutating_environment(
+	tmp_path: Path, monkeypatch, capsys
+) -> None:
+	"""--timeout 应只作用于本次执行，不污染同进程后续调用的环境变量。"""
+	module = _load_module()
+	monkeypatch.delenv(module._CHECK_TIMEOUT_ENV, raising=False)
+	monkeypatch.setattr(module, "changed_files", lambda repo, base, timeout=None: ["README.md"])
+	seen: list[float | None] = []
+
+	def fake_run_check(check, repo, base, timeout=None):  # noqa: ANN001 - 测试替身
+		seen.append(timeout)
+		return True, "", ""
+
+	monkeypatch.setattr(module, "run_check", fake_run_check)
+	assert module.main(["--repo", str(tmp_path), "--base", "", "--timeout", "5"]) == 0
+	assert seen
+	assert set(seen) == {5.0}
+	assert module._CHECK_TIMEOUT_ENV not in os.environ
+	assert "全部相关检查通过" in capsys.readouterr().out
 
 
 def test_receipt_check_single_consistent_receipt_passes(tmp_path: Path, monkeypatch) -> None:

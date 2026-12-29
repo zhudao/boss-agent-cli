@@ -12,6 +12,7 @@ from boss_agent_cli.auth.browser import (
 	_NETWORKIDLE_GRACE_MS,
 	_is_cookie_domain,
 	_find_logged_in_context,
+	_raise_if_security_page,
 	_safe_user_agent,
 	_find_zhipin_page,
 	_warm_home_for_runtime,
@@ -175,7 +176,7 @@ def test_login_via_browser_tolerates_networkidle_timeout(mock_sleep, mock_extrac
 	mock_page.goto.assert_any_call(LOGIN_PAGE_URL, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
 	mock_page.goto.assert_any_call(HOME_URL, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
 	mock_page.wait_for_load_state.assert_called_once_with("networkidle", timeout=_NETWORKIDLE_GRACE_MS)
-	mock_extract_stoken.assert_called_once_with(mock_page)
+	mock_extract_stoken.assert_called_once_with(mock_page, origin=HOME_URL.rstrip("/"))
 	mock_browser.close.assert_called_once()
 
 
@@ -198,7 +199,7 @@ def test_refresh_stoken_tolerates_networkidle_timeout(mock_extract_stoken):
 	mock_context.add_cookies.assert_called_once()
 	mock_page.goto.assert_called_once_with(HOME_URL, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
 	mock_page.wait_for_load_state.assert_called_once_with("networkidle", timeout=_NETWORKIDLE_GRACE_MS)
-	mock_extract_stoken.assert_called_once_with(mock_page)
+	mock_extract_stoken.assert_called_once_with(mock_page, origin=HOME_URL.rstrip("/"))
 	mock_browser.close.assert_called_once()
 
 
@@ -290,6 +291,29 @@ def test_warm_home_for_runtime_reports_false_when_goto_stalls():
 	mock_page.wait_for_load_state.side_effect = Exception("Timeout 3000ms exceeded")
 
 	assert _warm_home_for_runtime(mock_page, HOME_URL, stage="test") is False
+
+
+def test_warm_home_for_runtime_rejects_untrusted_final_url():
+	mock_page = MagicMock()
+	mock_page.url = "https://evil.example/landing"
+	mock_page.goto.return_value = None
+
+	with pytest.raises(RuntimeError, match="最终地址"):
+		_warm_home_for_runtime(mock_page, HOME_URL, stage="test")
+
+
+def test_security_page_classifier_ignores_untrusted_page_origin():
+	"""外域伪造安全页路径不能进入平台风控分类。"""
+	mock_page = MagicMock()
+	mock_page.url = "https://evil.example/web/passport/zp/security.html"
+
+	with patch(
+		"boss_agent_cli.api.zhipin_errors.platform_risk_page_response",
+		return_value={"code": 36, "message": "should not classify"},
+	) as classify:
+		_raise_if_security_page(mock_page)
+
+	classify.assert_not_called()
 
 
 def test_warm_home_for_runtime_reports_true_when_goto_succeeds():

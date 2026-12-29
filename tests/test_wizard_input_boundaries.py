@@ -13,8 +13,9 @@ from boss_agent_cli.wizard.actions import (
 	DEFAULT_ACTIONS,
 	execute_candidate_search,
 )
-from boss_agent_cli.wizard.models import WorkflowInputError
-from boss_agent_cli.wizard.runner import WorkflowActionError
+from boss_agent_cli.wizard.models import WorkflowInputError, WorkflowPlan
+from boss_agent_cli.wizard.runner import WorkflowActionError, WorkflowRunner
+from boss_agent_cli.wizard.store import WorkflowStore
 
 
 def _context(tmp_path, *, config: Any = None):
@@ -83,6 +84,107 @@ def test_export_rejects_non_string_output_before_search(tmp_path, monkeypatch):
 		DEFAULT_ACTIONS["candidate_export"](_context(tmp_path), {"query": "go", "output": ["x"]}, {})
 	assert exc_info.value.code == "INVALID_PARAM"
 	assert "output" in str(exc_info.value)
+
+
+def test_candidate_search_invalid_active_is_not_retried_or_sent(tmp_path):
+	action_calls = 0
+	platform_calls = 0
+
+	def candidate_factory(*args, **kwargs):
+		nonlocal platform_calls
+		platform_calls += 1
+		raise AssertionError("非法 active 不应构造平台")
+
+	def action(context, inputs, prior):
+		nonlocal action_calls
+		action_calls += 1
+		return DEFAULT_ACTIONS["candidate_search"](context, inputs, prior)
+
+	context = ActionContext(
+		data_dir=tmp_path,
+		platform="zhipin",
+		role="candidate",
+		logger=Logger(),
+		candidate_factory=candidate_factory,
+	)
+	plan = WorkflowPlan(
+		role="candidate",
+		platform="zhipin",
+		goal="job_search",
+		inputs={"query": "Python", "active": "not-a-level"},
+		requested_steps=("candidate_search",),
+		mode="headless",
+	)
+
+	with WorkflowStore(tmp_path) as store:
+		run = WorkflowRunner(store, {"candidate_search": action}).run(
+			plan, context, run_id="invalid-active", max_retries=2
+		)
+
+	assert run["status"] == "failed"
+	assert run["error"]["code"] == "INVALID_PARAM"
+	assert run["error"]["recoverable"] is False
+	assert action_calls == 1
+	assert platform_calls == 0
+
+
+def test_candidate_search_unencodable_query_is_nonrecoverable_invalid_param():
+	with pytest.raises(WorkflowActionError) as exc_info:
+		execute_candidate_search(
+			None, None, None, {"query": "\udcff"}, pipeline=_search_must_not_run
+		)
+
+	assert exc_info.value.code == "INVALID_PARAM"
+	assert exc_info.value.recoverable is False
+
+
+@pytest.mark.parametrize(
+	"action_name, inputs",
+	[
+		("recruiter_reply", {"friend_id": 42, "message": "bad-\udcff"}),
+		("recruiter_resume", {"geek_id": "geek-\udcff", "job_id": "job-1"}),
+	],
+)
+def test_recruiter_unencodable_inputs_are_not_retried_or_sent(tmp_path, action_name, inputs):
+	action_calls = 0
+	platform_calls = 0
+
+	def recruiter_factory(*args, **kwargs):
+		nonlocal platform_calls
+		platform_calls += 1
+		raise AssertionError("不可编码招聘者输入不应构造平台")
+
+	def action(context, action_inputs, prior):
+		nonlocal action_calls
+		action_calls += 1
+		return DEFAULT_ACTIONS[action_name](context, action_inputs, prior)
+
+	context = ActionContext(
+		data_dir=tmp_path,
+		platform="zhipin",
+		role="recruiter",
+		logger=Logger(),
+		recruiter_factory=recruiter_factory,
+	)
+	plan = WorkflowPlan(
+		role="recruiter",
+		platform="zhipin",
+		goal=action_name,
+		inputs=inputs,
+		requested_steps=(action_name,),
+		mode="headless",
+	)
+
+	with WorkflowStore(tmp_path) as store:
+		run = WorkflowRunner(store, {action_name: action}).run(
+			plan, context, run_id=f"unencodable-{action_name}", max_retries=2
+		)
+
+	assert run["status"] == "failed"
+	assert run["error"]["code"] == "INVALID_PARAM"
+	assert run["error"]["recoverable"] is False
+	assert action_calls == 1
+	assert platform_calls == 0
 
 
 def test_export_rejects_blocked_parent_before_search(tmp_path, monkeypatch):

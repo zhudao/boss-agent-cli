@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, ContextManager, Protocol
 from urllib.parse import parse_qs, quote, urlsplit
 
+from boss_agent_cli.api.browser_urls import is_secure_zhipin_url
 from boss_agent_cli.api.zhipin_errors import normalize_risk_code, platform_risk_page_response
 from boss_agent_cli.api.request_budget import (
 	cancellable_sleep,
@@ -55,7 +56,9 @@ def _is_local_cache_error(exc: BaseException) -> bool:
 
 
 def _joblist_query_params(packet: Any) -> dict[str, list[str]]:
-	url = getattr(packet, "url", None)
+	url = getattr(getattr(packet, "response", None), "url", None)
+	if not isinstance(url, str) or not url:
+		url = getattr(packet, "url", None)
 	if not isinstance(url, str) or not url:
 		url = getattr(getattr(packet, "request", None), "url", None)
 	if not isinstance(url, str) or not url:
@@ -67,7 +70,7 @@ def _joblist_query_params(packet: Any) -> dict[str, list[str]]:
 
 
 def packet_page_no(packet: Any) -> int | None:
-	"""从监听包的请求 URL 读页码，用于区分断点恢复时的各页响应。"""
+	"""从监听包已验证的响应 URL 读页码，用于区分恢复时的各页响应。"""
 	return _page_no_from_params(_joblist_query_params(packet))
 
 
@@ -121,6 +124,24 @@ def _same_profile_directory(candidate: str, expected: Path) -> bool:
 
 _CRAWL_FETCH_SCRIPT = """
 async function (path, params, timeoutMs) {
+	const isSecureZhipinUrl = (rawUrl) => {
+		if (typeof rawUrl !== 'string' || !rawUrl) return false;
+		if (rawUrl.slice(0, 8).toLowerCase() !== 'https://') return false;
+		const rest = rawUrl.slice(8);
+		const authorityEnd = rest.search(/[/?#]/);
+		const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
+		if (!authority || authority.includes('@')) return false;
+		try {
+			const parsed = new URL(rawUrl);
+			const rawHost = parsed.hostname.toLowerCase();
+			const host = rawHost.replace(/\\.$/, '');
+			return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === ''
+				&& (parsed.port === '' || parsed.port === '443') && !rawHost.endsWith('..')
+				&& (host === 'zhipin.com' || host.endsWith('.zhipin.com'));
+		} catch (_) {
+			return false;
+		}
+	};
 	const controller = new AbortController();
 	let timer;
 	const deadline = new Promise((_, reject) => {
@@ -136,7 +157,14 @@ async function (path, params, timeoutMs) {
 				method: 'GET', credentials: 'include', signal: controller.signal,
 				headers: {'Accept': 'application/json, text/plain, */*'},
 			});
-			if (resp.status === 429) return JSON.stringify({status: 429, text: '',
+			const secureFinalUrl = isSecureZhipinUrl(resp.url);
+			if (!secureFinalUrl) {
+				return JSON.stringify({status: resp.status, text: '', url: resp.url || '',
+					content_type: resp.headers.get('Content-Type') || '',
+					unsafe_final_url: true});
+			}
+			if (resp.status === 429) return JSON.stringify({status: 429, text: '', url: resp.url,
+				content_type: resp.headers.get('Content-Type') || '',
 				retry_after: resp.headers.get('Retry-After') || ''});
 			const text = await resp.text();
 			return JSON.stringify({status: resp.status, text, url: resp.url,
@@ -392,18 +420,26 @@ class DrissionCrawlerSession:
 	def _joblist_packet_body(self, packet: Any) -> Any:
 		"""解析监听包，并在按页码筛选之前执行统一的风险检查。"""
 		response = getattr(packet, "response", None)
+		response_url = getattr(response, "url", None)
+		if not isinstance(response_url, str) or not is_secure_zhipin_url(response_url):
+			raise RuntimeError("职位监听响应最终地址不是受信任的 HTTPS BOSS 地址")
 		body = self._normalize_response_body(getattr(response, "body", None))
 		if isinstance(body, dict):
 			self._raise_if_risk_response(body)
-		response_url = getattr(response, "url", None) or getattr(packet, "url", "")
 		page_risk = platform_risk_page_response(
-			url=response_url if isinstance(response_url, str) else "",
+			url=response_url,
 			body=body if isinstance(body, str) else "",
 		)
 		if page_risk is not None:
 			raise CrawlRiskError.from_response(page_risk)
 		if getattr(response, "status", None) == 403:
 			raise CrawlRiskError("职位监听请求 HTTP 403，已停止；请在官方目标业务页确认恢复")
+		try:
+			response_path = urlsplit(response_url).path
+		except ValueError as exc:
+			raise RuntimeError("职位监听响应最终地址格式无效") from exc
+		if response_path != JOBLIST_PATH:
+			raise RuntimeError("职位监听响应路径不是允许的职位列表接口")
 		return body
 
 	def _wait_for_joblist_packet(self, target_page: int, *, query: str, city_code: str) -> Any | None:
@@ -473,6 +509,7 @@ class DrissionCrawlerSession:
 					position = self._page_no
 					if position is None or target_page <= position:
 						self._page.get(f"https://www.zhipin.com/web/geek/jobs?city={city_code}&query={quote(query)}")
+						self._require_secure_platform_page()
 						position = 1
 					while position < target_page:
 						# 每次翻页都会触发一次真实的 joblist 请求：预算与共享租约
@@ -544,9 +581,10 @@ class DrissionCrawlerSession:
 		if self._page is None:
 			raise RuntimeError("Drission crawler session is not open")
 		url = str(getattr(self._page, "url", "") or "")
-		if "zhipin.com" not in url:
+		if not is_secure_zhipin_url(url):
 			with self._attempt("list-navigation"):
 				self._page.get(f"https://www.zhipin.com/web/geek/jobs?city={city_code}&query={quote(query)}")
+				self._require_secure_platform_page()
 			# 导航回到列表第 1 页；显式页码请求不依赖可见页，但后续监听路径要知道位置。
 			self._page_no = 1
 		return self._fetch_json_in_page(
@@ -563,6 +601,7 @@ class DrissionCrawlerSession:
 		if self._page is None:
 			raise RuntimeError("Drission crawler session is not open")
 
+		self._require_secure_platform_page()
 		self._raise_if_security_page()
 		kind = "detail-fetch" if path == JOB_CARD_PATH else "list-fetch"
 		run_js = getattr(self._page, "run_js", None)
@@ -570,12 +609,15 @@ class DrissionCrawlerSession:
 			with self._attempt(kind):
 				raw = run_js(_CRAWL_FETCH_SCRIPT, path, params, self._timeout * 1000, timeout=self._timeout + 1)
 				if raw is not None:
+					self._require_secure_platform_page()
 					return self._decode_fetch_response(raw)
 
 		# 2) CDP evaluate + awaitPromise for async fetch if sync path unavailable.
+		self._require_secure_platform_page()
 		if callable(getattr(self._page, "run_cdp", None)):
 			with self._attempt(kind + "-cdp"):
 				raw = self._fetch_json_via_cdp_evaluate(path, params)
+				self._require_secure_platform_page()
 				return self._decode_fetch_response(raw)
 		raise RuntimeError("页面内请求没有可用的求值通道")
 
@@ -588,24 +630,29 @@ class DrissionCrawlerSession:
 		if not isinstance(raw, dict):
 			raise RuntimeError(f"页面内请求返回类型异常：{type(raw).__name__}（async JS 未等待完成时常见为 None）")
 		status = int(raw.get("status") or 0)
+		if raw.get("interrupted"):
+			raise TimeoutError("页面内读取请求或响应体超时")
+		if raw.get("error") and not raw.get("unsafe_final_url"):
+			raise RuntimeError("页面内请求失败")
+		if status <= 0 and not raw.get("unsafe_final_url"):
+			raise RuntimeError("页面内请求失败")
+		final_url = raw.get("url")
+		if raw.get("unsafe_final_url") or not isinstance(final_url, str) or not is_secure_zhipin_url(final_url):
+			raise RuntimeError("页面内请求最终地址不是受信任的 HTTPS BOSS 地址")
 		text = str(raw.get("text") or "")
 		try:
 			payload = json.loads(text)
 		except (ValueError, RecursionError):
 			payload = None
-		if isinstance(payload, dict):
-			self._raise_if_risk_response(payload)
 		page_risk = platform_risk_page_response(
-			url=str(raw.get("url") or ""), content_type=str(raw.get("content_type") or ""), body=text
+			url=final_url, content_type=str(raw.get("content_type") or ""), body=text
 		)
 		if page_risk is not None:
 			raise CrawlRiskError.from_response(page_risk)
+		if isinstance(payload, dict):
+			self._raise_if_risk_response(payload)
 		if status == 403:
 			raise CrawlRiskError("页面内请求 HTTP 403，已停止；请在官方页面核对后显式恢复")
-		if raw.get("interrupted"):
-			raise TimeoutError("页面内读取请求或响应体超时")
-		if raw.get("error") or status <= 0:
-			raise RuntimeError("页面内请求失败")
 		if status == 429 or isinstance(payload, dict) and payload.get("code") in (9, "9"):
 			self._record_rate_limit(raw.get("retry_after"))
 			return {"code": 9, "message": "请求频率受限", "zpData": {}}
@@ -728,12 +775,18 @@ class DrissionCrawlerSession:
 				raise
 			navigation_error = self._failure_reason(error, secrets=self._seed_cookies.values())
 		self._raise_if_platform_risk_page()
+		if navigation_error:
+			return SessionSeedResult(navigation_error=navigation_error)
+		if not is_secure_zhipin_url(str(getattr(self._page, "url", "") or "")):
+			navigation_error = navigation_error or "seed 导航最终地址不是受信任的 HTTPS BOSS 地址"
+			return SessionSeedResult(navigation_error=navigation_error)
 		cookie_items = [
 			{
 				"name": str(name),
 				"value": str(value),
 				"domain": ".zhipin.com",
 				"path": "/",
+				"secure": True,
 			}
 			for name, value in self._seed_cookies.items()
 			if name and value is not None
@@ -923,6 +976,10 @@ class DrissionCrawlerSession:
 			return
 		self._raise_if_platform_risk_page()
 		url = str(getattr(self._page, "url", "")).lower()
+		if not is_secure_zhipin_url(url):
+			if require_job_list:
+				self._require_secure_platform_page()
+			return
 		html = str(getattr(self._page, "html", ""))[:4000].lower()
 		if self._looks_like_login(url, html):
 			raise CrawlRiskError(
@@ -953,12 +1010,21 @@ class DrissionCrawlerSession:
 		if self._page is None:
 			return
 		url = str(getattr(self._page, "url", ""))
+		if not is_secure_zhipin_url(url):
+			return
 		page_risk = platform_risk_page_response(url=url)
 		if page_risk is None:
 			html = str(getattr(self._page, "html", ""))[:4000]
 			page_risk = platform_risk_page_response(url=url, content_type="text/html", body=html)
 		if page_risk is not None:
 			raise CrawlRiskError.from_response(page_risk)
+
+	def _require_secure_platform_page(self) -> None:
+		if self._page is None:
+			raise RuntimeError("Drission crawler session is not open")
+		url = str(getattr(self._page, "url", "") or "")
+		if not is_secure_zhipin_url(url):
+			raise RuntimeError("采集页面最终地址不是受信任的 HTTPS BOSS 地址")
 
 	@staticmethod
 	def _raise_if_risk_response(payload: dict[str, Any]) -> None:

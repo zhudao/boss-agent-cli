@@ -34,6 +34,123 @@ def test_browser_session_defaults():
 	assert session._cookies == {"wt2": "abc"}
 
 
+@pytest.mark.parametrize(
+	"url",
+	[
+		"https://evil.example/wapi/zpgeek/friend/add.json",
+		"http://www.zhipin.com/wapi/zpgeek/friend/add.json",
+		"https://user:pass@www.zhipin.com/wapi/zpgeek/friend/add.json",
+		"https://www.zhipin.com:8443/wapi/zpgeek/friend/add.json",
+		"https://www.zhipin.com..../wapi/zpgeek/friend/add.json",
+		"https://[::1/wapi/zpgeek/friend/add.json",
+		"https:////evil.example/wapi/zpgeek/friend/add.json",
+		"///evil.example/wapi/zpgeek/friend/add.json",
+		"\\evil.example\\wapi\\zpgeek\\friend\\add.json",
+		" https://evil.example/wapi/zpgeek/friend/add.json",
+		"/\\evil.example\\wapi\\zpgeek\\friend\\add.json",
+	],
+)
+def test_request_rejects_unsafe_absolute_initial_url_before_browser_use(url):
+	"""Credentials must not reach an unsafe target before final URL validation."""
+	session = BrowserSession(cookies={"wt2": "private"}, user_agent="UA")
+	session._ensure_started = MagicMock()
+	session._raise_if_security_page = MagicMock()
+	session._send_fetch = MagicMock()
+
+	response = session.request("POST", url)
+
+	assert response["__cli_error_code__"] == "NETWORK_ERROR"
+	assert response["__cli_error_details__"] == {
+		"outcome": "not_sent",
+		"request_sent": False,
+		"replay_safe": True,
+		"reason": "unsafe_initial_url",
+	}
+	session._ensure_started.assert_not_called()
+	session._raise_if_security_page.assert_not_called()
+	session._send_fetch.assert_not_called()
+
+
+def test_request_unsafe_initial_url_does_not_echo_query():
+	secret_url = "https://evil.example/wapi/test?wt2=private-cookie"
+	session = BrowserSession(cookies={"wt2": "private"}, user_agent="UA")
+	session._ensure_started = MagicMock()
+	session._raise_if_security_page = MagicMock()
+	session._send_fetch = MagicMock()
+
+	response = session.request("POST", secret_url)
+
+	assert "private-cookie" not in str(response)
+	assert secret_url not in str(response)
+
+
+def test_request_allows_trusted_absolute_initial_url():
+	session = BrowserSession(cookies={}, user_agent="UA")
+	session._ensure_started = MagicMock()
+	session._send_fetch = MagicMock(return_value={"code": 0, "zpData": {"ok": True}})
+
+	response = session.request("GET", "https://www.zhipin.com/wapi/zpgeek/job/detail.json")
+
+	assert response == {"code": 0, "zpData": {"ok": True}}
+	session._ensure_started.assert_called_once()
+	session._send_fetch.assert_called_once()
+
+
+def test_request_allows_relative_initial_url():
+	session = BrowserSession(cookies={}, user_agent="UA")
+	session._ensure_started = MagicMock()
+	session._send_fetch = MagicMock(return_value={"code": 0, "zpData": {"ok": True}})
+
+	response = session.request("GET", "/wapi/zpgeek/job/detail.json")
+
+	assert response == {"code": 0, "zpData": {"ok": True}}
+	session._ensure_started.assert_called_once()
+	session._send_fetch.assert_called_once()
+
+
+def test_browser_session_log_redacts_custom_logger_message():
+	secret = "secret-" + "candidate"
+	logger = MagicMock()
+	session = BrowserSession(cookies={}, user_agent="UA", logger=logger)
+
+	session._log(f"request failed token={secret}")
+
+	logged = logger.debug.call_args.args[0]
+	assert secret not in logged
+	assert "token=[REDACTED]" in logged
+
+
+def test_browser_session_log_redacts_verbose_stderr(monkeypatch, capsys):
+	secret = "cookie-" + "candidate"
+	monkeypatch.setenv("BOSS_BROWSER_VERBOSE", "1")
+	session = BrowserSession(cookies={}, user_agent="UA")
+
+	session._log(f"request failed Cookie: wt2={secret}")
+
+	err = capsys.readouterr().err
+	assert "[browser] diagnostic emitted; configure a logger for details" in err
+	assert secret not in err
+
+
+@pytest.mark.parametrize("use_logger", [True, False])
+def test_browser_session_log_strips_control_chars_before_redaction(monkeypatch, capsys, use_logger):
+	secret = "secret-" + "candidate"
+	logger = MagicMock() if use_logger else None
+	if not use_logger:
+		monkeypatch.setenv("BOSS_BROWSER_VERBOSE", "1")
+	session = BrowserSession(cookies={}, user_agent="UA", logger=logger)
+
+	session._log(f"request token={secret}]0;title CSI=[31m")
+
+	text = logger.debug.call_args.args[0] if logger is not None else capsys.readouterr().err
+	assert secret not in text
+	if logger is not None:
+		assert "token=[REDACTED]" in text
+	else:
+		assert "[browser] diagnostic emitted; configure a logger for details" in text
+	assert "\x1b" not in text
+
+
 def test_fetch_ws_url_success():
 	with patch("httpx.get") as mock_get:
 		mock_resp = MagicMock()

@@ -10,7 +10,12 @@
 uv run python scripts/quality_baseline.py
 uv run python scripts/quality_baseline.py --json        # 结构化结果
 uv run python scripts/quality_baseline.py --skip-mypy   # 只做快速本地迭代，不用于合并前
+uv run python scripts/quality_baseline.py --timeout 1200 --deadline 2700
 ```
+
+- `--timeout` 限制单步时长（默认 1200 秒），`--deadline` 限制整次运行（默认 2700 秒）；对应环境变量为 `BOSS_QUALITY_BASELINE_TIMEOUT` 与 `BOSS_QUALITY_BASELINE_DEADLINE`。总预算优先，剩余预算会裁剪后续步骤。
+- 超时会终止整个进程组（POSIX 进程组 `SIGKILL`，Windows `taskkill /T /F` 尽力清理），并通过可中断的读取线程与有限宽限关闭管道，避免脱离进程组的后代持管道阻塞调用方；已知父进程先退出时可能残留孤立后代。超时返回 `status: "timeout"`；总预算耗尽但尚未启动的步骤记为 `deadline_exceeded`，均使退出码为 1。
+- stdout/stderr 每个流只保留末尾 1 MiB，避免异常输出耗尽内存。
 
 ## check_changed.py
 
@@ -21,9 +26,15 @@ uv run python scripts/check_changed.py                 # 相对 origin/master �
 uv run python scripts/check_changed.py --list-only     # 只列出将执行的检查与原因，不真跑
 uv run python scripts/check_changed.py --base ""       # 只看工作区 / 暂存区改动
 uv run python scripts/check_changed.py --base <ref>    # 指定基线 ref
+uv run python scripts/check_changed.py --timeout 300   # 单项检查超时秒数（默认 900）
 ```
 
 映射规则与 `CONTRIBUTING.md` 的分层检查矩阵一一对应；命令面改动命中 `mcp_server.py` 或 `mcp-server/server.py` 时也会追加 MCP 协议测试。改动文件未命中任何面时不执行检查（本地无需重复已由 CI 覆盖的全量）。
+每项外部命令都有执行时长、输出字节与进程树回收上限：超时默认 900 秒，可用 `--timeout` 或
+`BOSS_CHECK_CHANGED_TIMEOUT` 调整（非正数或非有限值会以退出码 2 报错）；stdout / stderr
+各只保留末尾最多 16 MiB。超时或超限时停止子进程及其后代并返回非零诊断，不会无限阻塞
+本地门禁。POSIX 用独立会话回收整个进程组；Windows 用 `taskkill /T /F` 尽力清理，父进程
+先退出时可能残留孤立后代。
 
 ## release_receipt.py
 
@@ -50,7 +61,7 @@ uv run python scripts/verify_release.py --artifacts dist/release-check --json
 uv run python scripts/verify_release.py --artifacts dist/release-check --fresh-install --python 3.11.15 --json
 
 # 发布后从 PyPI 精确安装并复验；与 --artifacts 互斥
-uv run python scripts/verify_release.py --pypi-version 3.0.0 --python 3.11.15 --json
+uv run python scripts/verify_release.py --pypi-version X.Y.Z --python 3.11.15 --json
 ```
 
 - 安装验证只执行 CLI schema/平台列表、MCP 握手和工具清单比对，以及不发送的预览和未确认操作拒绝；使用隔离 PATH、临时工作目录与数据目录，不使用真实账户。
@@ -59,6 +70,20 @@ uv run python scripts/verify_release.py --pypi-version 3.0.0 --python 3.11.15 --
 - stdout 始终输出一个 JSON 报告（`--json` 可显式传入），stderr 输出步骤进度。`steps` 区分 `passed`、`failed`、`not_run`；没有请求的联网步骤不算通过。检查失败返回非零退出码。
 - 子进程失败时 `steps[].error` 带上 stderr 的有界尾部（末尾 12 行、单行 300 字符）；凭据先抹成 `[REDACTED]` 再截断（URL userinfo、无 scheme 的 `user:pass@host`、`token=` / `password=` 等键值与 Bearer 令牌）：刚发布后 PyPI 索引尚未传播与真实依赖冲突都表现为安装失败，只有 uv 自己的诊断能区分两者（Issue #1107）。
 - `_release_probe.py` 是安装验证使用的子进程探针，不是 `boss` 顶层命令。工具不代替 `quality_baseline.py`、smoke dry-run 或 fixture eval，也不会修改 GitHub/PyPI。
+
+## wheel_validation.py
+
+`verify_release.py` 与 `package_portable.py` 共用的 wheel 归档校验模块：按 PEP 427 检查文件名 tags、`WHEEL`/`RECORD` 控制文件、成员路径、CRC、大小和强哈希；仅作为内部库调用，不单独执行发布或联网操作。
+
+## build_accepted_dist.sh
+
+从当前 `HEAD` 的 `git archive` 内容按目标 tag 的构建约束和 `SOURCE_DATE_EPOCH` 构建 wheel 与 sdist，再用 `release_receipt.py` 核对回执中的 SHA-256；不发布、不调用 GitHub/PyPI。发布 tag 前在新目录运行，与验收回执配套使用。
+
+```bash
+bash scripts/build_accepted_dist.sh vX.Y.Z dist/release-check
+```
+
+首个参数必须是带 `v` 的 tag，第二个参数是输出目录。回执或约束缺失、构建版本与 tag 不一致、或任一产物摘要不匹配都会以非零状态退出。
 
 ## smoke_p0.py
 P0 冒烟测试：以子进程依次运行 `boss doctor/status/search/detail` 四步，并校验 stdout JSON 信封契约（恰好含 `ok/schema_version/command/data/pagination/error/hints` 七键、exit code 与 `ok` 一致、错误信封含 `code`/`recoverable`/`recovery_action`）。已登录时 search/detail 步骤会真实触网。CI 与本地排障复用。
@@ -97,6 +122,10 @@ Windows PowerShell 等价入口：
 
 `--dry-run` 仅打印将执行的 JS payload 用于审阅，不连 CDP。
 
+## probe_recruiter_chat_frontend.ps1
+
+`probe_recruiter_chat_frontend.py` 的 Windows PowerShell 启动器：把参数转发给同目录的 Python 脚本，需先启动带 CDP 的招聘者浏览器会话。不要把输出发布到公开日志；仅用于本地诊断。
+
 ## capture_request_identity.py
 
 记录 BOSS 直聘页面实际发出的请求身份（完整请求头、请求体、状态码），用来核对 httpx 通道与浏览器通道是否一致——是证据采集，不是平台风控绕过。需要在本地可信环境启动带远程调试端口的 Chrome，并手动完成登录。
@@ -117,7 +146,12 @@ uv run python scripts/capture_request_identity.py --cdp-url http://localhost:922
 ```bash
 uv run scripts/package_portable.py --platform macos-arm64 --output dist/portable
 uv run scripts/package_portable.py --wheel dist/boss_agent_cli-*.whl   # 复用已构建的 wheel
+uv run scripts/package_portable.py --timeout 900   # uv build 超时秒数（默认 600）
 ```
+
+`uv build --wheel` 默认最多运行 600 秒，可用 `--timeout` 或
+`BOSS_PORTABLE_BUILD_TIMEOUT` 调整；超时会终止整棵进程树。stdout / stderr
+各保留末尾最多 1 MiB 用于诊断，敏感凭据在截断前先脱敏。
 
 ## update_contributors.py
 

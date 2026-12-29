@@ -222,7 +222,12 @@ def test_scripts_readme_indexes_every_script():
 	`quality_baseline.py` 这类最常用入口曾长期不在索引里，只能靠读源码发现。
 	"""
 	indexed = read("scripts/README.md")
-	scripts = sorted(path.name for path in (ROOT / "scripts").glob("*.py") if not path.name.startswith("_"))
+	scripts = sorted(
+		path.name
+		for pattern in ("*.py", "*.sh", "*.ps1")
+		for path in (ROOT / "scripts").glob(pattern)
+		if not path.name.startswith("_")
+	)
 	assert scripts
 	missing = [name for name in scripts if f"## {name}" not in indexed]
 	assert not missing, f"scripts/README.md 缺少脚本条目: {missing}"
@@ -431,6 +436,7 @@ def test_marketing_submission_doc_marks_itself_as_historical_snapshot():
 	assert "PyPI" in content
 	assert "`boss schema`" in content
 	assert "2026-08-27 快照" in content
+	assert "CodeQL / GitGuardian 外部状态" in content
 
 
 def test_xiaohongshu_current_copy_matches_released_version_and_marks_stale_images():
@@ -455,6 +461,66 @@ def test_xiaohongshu_current_copy_matches_released_version_and_marks_stale_image
 	assert f"`{__version__}`" in material
 	assert "不可直接上传" in readme
 	assert "重建并逐页复核前不得作为当前素材发布" in readme
+
+
+def test_marketing_copy_uses_command_specific_write_confirmations():
+	"""写操作确认必须按命令描述，不能把所有写命令都说成强制 `--yes`。"""
+	pack = read("docs/marketing/promotion-pack.md")
+	assert "按命令要求显式触发 / 确认" in pack
+	assert "按命令要求显式触发或确认" in pack
+	assert "需显式确认后才执行写操作" not in pack
+	assert "Write actions need explicit confirmation" not in pack
+	assert "所有写操作需显式确认" not in pack
+	assert "`boss schema` 与任意命令的实际输出" not in pack
+
+	for path in (
+		"docs/marketing/zh-launch-story.md",
+		"docs/marketing/en-launch-story.md",
+		"docs/marketing/promotion-article.md",
+	):
+		content = read(path)
+		assert "需显式确认" not in content, path
+		assert "require explicit operator confirmation" not in content, path
+
+	publish = read("docs/marketing/xiaohongshu/publish-copy.md")
+	assert "旧版本图文产物" in publish
+	assert "逐页复核前不得上传" in publish
+
+	material = read("docs/marketing/xiaohongshu/promotion-material.md")
+	assert "不要这样写" in material
+	assert "结果未知时禁止盲目重放" in material
+
+	article = read("docs/marketing/promotion-article.md")
+	for key in ("schema_version", "pagination", "error", "hints"):
+		assert f'"{key}"' in article, f"推广长文 JSON 示例缺少 {key}"
+
+
+def test_marketing_docs_describe_actual_ci_and_output_exceptions():
+	"""推广文案应描述真实门禁，并披露人工直出例外。"""
+	workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+	assert workflows, "应存在 GitHub Actions 工作流"
+	for path in ("docs/marketing/zh-launch-story.md", "docs/marketing/en-launch-story.md"):
+		content = read(path)
+		assert "CodeQL" in content, path
+		assert "2026-12-29" in content, path
+	assert "CodeQL / GitGuardian 外部状态" in read("docs/marketing/awesome-submissions.md")
+
+	pack = read("docs/marketing/promotion-pack.md")
+	assert "机器模式输出七键 JSON 信封" in pack
+	assert "`stats` / `export` 的 HTML 与 `digest` 的 Markdown 直出" in pack
+
+	readme = read("README.md")
+	readme_en = read("README.en.md")
+	commands = read("docs/commands.md")
+	commands_en = read("docs/commands.en.md")
+	assert "机器模式输出" in readme
+	assert "显式 `--json` 仍返回信封" in readme
+	assert "machine mode emits" in readme_en
+	assert "explicit `--json` still returns an envelope" in readme_en
+	assert "机器模式下" in commands
+	assert "默认直出是文档化的面向人工例外" in commands
+	assert "in machine mode" in commands_en
+	assert "documented exception" in commands_en
 
 
 def test_codeowners_paths_exist():
@@ -672,11 +738,15 @@ def test_issue_templates_collect_contract_and_platform_context():
 	assert "平台漂移" in bug
 	assert "JSON 信封" in bug
 	assert "redacted" in bug or "脱敏" in bug
+	for field in ("entrypoint", "run_mode", "expected_actual", "evidence_attachment"):
+		assert field in bug, f"bug_report.yml 缺少证据字段: {field}"
 
 	assert "platform" in feature
 	assert "role" in feature
 	assert "JSON 信封" in feature
 	assert "Agent" in feature
+	for field in ("entrypoint", "run_mode", "expected_actual", "evidence_attachment"):
+		assert field in feature, f"feature_request.yml 缺少证据字段: {field}"
 
 	assert "docs-parity" in docs
 	assert "README.en.md" in docs
@@ -867,6 +937,12 @@ def test_pages_artifact_name_is_unique_per_run_attempt():
 	assert workflow["jobs"]["deploy"]["environment"]["name"] == "github-pages"
 
 
+def test_pages_deploy_is_limited_to_master():
+	"""手动重跑也只能把主线 demo 发布到公开 Pages。"""
+	workflow = load_yaml(".github/workflows/pages.yml")
+	assert workflow["jobs"]["deploy"]["if"] == "github.ref == 'refs/heads/master'"
+
+
 def test_release_workflow_does_not_restore_caches():
 	"""发布构建不吃缓存：master 上的 CI 写入的缓存会被带进持有 PyPI 令牌的环境。"""
 	steps = _workflow_steps(".github/workflows/release.yml")
@@ -904,7 +980,10 @@ def test_untrusted_star_history_generator_cannot_access_write_token():
 
 	assert workflow["permissions"] == {}
 	assert generation["permissions"] == {"contents": "read"}
-	assert publish["permissions"] == {"actions": "read"}
+	assert publish["permissions"] == {"actions": "read", "contents": "read"}
+	checkout = next(step for step in publish["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))
+	assert "token" not in checkout["with"]
+	assert "STAR_HISTORY_TOKEN" not in str(checkout)
 	fetch = next(step for step in generation["steps"] if step.get("name") == "Fetch stargazer timestamps")
 	generate = next(step for step in generation["steps"] if step.get("name") == "Generate light and dark SVGs without credentials")
 	assert fetch["env"]["GH_TOKEN"] == "${{ secrets.STAR_HISTORY_TOKEN }}"

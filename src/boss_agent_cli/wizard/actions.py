@@ -319,7 +319,7 @@ def _detail_filter_inputs(
 		active = resolve_active_level(_optional_str(inputs.get("active")))
 	except ValueError as exc:
 		raise WorkflowActionError(
-			"INVALID_PARAM", str(exc), recoverable=True, recovery_action="修正 active 取值后重试"
+			"INVALID_PARAM", str(exc), recoverable=False, recovery_action="修正 active 取值后重试"
 		) from exc
 	return welfare_conditions, active
 
@@ -353,7 +353,7 @@ def execute_candidate_search(
 		raise WorkflowActionError(
 			"INVALID_PARAM",
 			str(exc),
-			recoverable=True,
+			recoverable=False,
 			recovery_action="换成只含普通 Unicode 文本的搜索关键词后重试",
 		) from exc
 	welfare_conditions, active = _detail_filter_inputs(inputs)
@@ -569,12 +569,13 @@ def _reject_unencodable_inputs(**fields: str | None) -> None:
 	raise WorkflowActionError(
 		"INVALID_PARAM",
 		f"{' / '.join(bad)} 含有无法按 UTF-8 编码的字符（如孤立代理项），请求未发出",
-		recoverable=True,
+		recoverable=False,
 		recovery_action=(
 			"去掉无效字符后新建 workflow（同一 run 的输入已绑定，不能原地改写）；"
 			"编号建议重新从 HR 沟通列表输出中取"
 		),
 		replay_safe=True,
+		auto_retry=False,
 	)
 
 

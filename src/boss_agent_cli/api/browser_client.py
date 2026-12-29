@@ -17,7 +17,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlsplit
 from types import TracebackType
 from typing import Any, Callable, Mapping
 from patchright.sync_api import sync_playwright
@@ -37,6 +37,7 @@ from boss_agent_cli.api.browser_urls import (
 	is_secure_zhipin_url,
 	is_valid_cdp_http_url,
 	is_valid_cdp_ws_url,
+	safe_cdp_endpoint,
 )
 from boss_agent_cli.api.endpoints_loader import EndpointSpec, endpoint_for_request
 from boss_agent_cli.api.httpx_helpers import new_trace_id
@@ -48,11 +49,41 @@ from boss_agent_cli.api.request_budget import (
 	retry_after_seconds,
 )
 from boss_agent_cli.api.zhipin_errors import platform_risk_page_response, raise_platform_risk_response
+from boss_agent_cli.output import redact_sensitive_text
 from boss_agent_cli.services.json_files import path_mode
+from boss_agent_cli.services.text_files import strip_control
 
 HOME_URL = "https://www.zhipin.com/"
 
 # is_secure_zhipin_url 来自 api.browser_urls 的精确 hostname + HTTPS 校验（单一实现，避免多处漂移）。
+
+
+def _unsafe_initial_request_url(url: object) -> bool:
+	"""Return whether an absolute request target is unsafe before browser fetch.
+
+	Relative URLs are resolved by the already-validated BOSS page and remain useful
+	for internal callers. Any absolute or scheme-relative target must pass the same
+	HTTPS, host, userinfo and port checks used for final response URLs.
+	"""
+	if not isinstance(url, str):
+		return True
+	# Chromium trims surrounding ASCII whitespace and strips C0 controls while
+	# parsing fetch URLs. Reject those inputs instead of validating a different
+	# string than the browser will actually request.
+	if not url or url != url.strip() or any(ord(char) < 0x20 or ord(char) == 0x7F for char in url):
+		return True
+	# WHATWG URL parsing treats leading backslashes and ``///host`` like a
+	# network-path reference. Python's urlsplit classifies those as relative,
+	# so reject them before Chromium can reinterpret the target cross-origin.
+	if url.startswith(("//", "/\\", "\\")):
+		return True
+	try:
+		parsed = urlsplit(url)
+	except (TypeError, ValueError):
+		return True
+	if not parsed.scheme and not parsed.netloc:
+		return False
+	return not is_secure_zhipin_url(url)
 
 
 def _find_reusable_zhipin_page(context: Any) -> Any | None:
@@ -103,19 +134,6 @@ class BrowserNavigationError(RuntimeError):
 		if cause_text:
 			payload["cause"] = cause_text
 		return payload
-
-
-def safe_cdp_endpoint(url: str) -> str:
-	"""日志与错误文案只保留调试端点的 scheme / host / port。"""
-	try:
-		parsed = urlparse(url)
-		host = parsed.hostname
-		if not host:
-			return "<cdp-endpoint>"
-		port = f":{parsed.port}" if parsed.port is not None else ""
-		return f"{parsed.scheme}://{host}{port}"
-	except ValueError:
-		return "<cdp-endpoint>"
 
 
 class ChatTabCdpUnreachable(RuntimeError):
@@ -224,6 +242,32 @@ _FETCH_SCRIPT = r"""
 
 					started = true;
 					const resp = await fetch(fetchUrl, options);
+					// Validate the final URL before classifying HTTP status codes. A redirect
+					// to an external origin must never turn its 403/429 into a BOSS risk or
+					// rate-limit signal (the response may be attacker-controlled).
+					let secureFinalUrl = false;
+					try {
+						const finalUrl = new URL(String(resp.url || ''));
+						const rawHost = finalUrl.hostname.toLowerCase();
+						const host = rawHost.replace(/\.$/, '');
+						secureFinalUrl = finalUrl.protocol === 'https:'
+							&& !finalUrl.username && !finalUrl.password
+							&& (!finalUrl.port || finalUrl.port === '443')
+							&& !rawHost.endsWith('..')
+							&& (host === 'zhipin.com' || host.endsWith('.zhipin.com'));
+					} catch (_) {
+						secureFinalUrl = false;
+					}
+					if (!secureFinalUrl) {
+						const body = await resp.text();
+						const title = (body.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
+						const contentType = resp.headers.get('Content-Type') || '';
+						const isHtml = /html/i.test(contentType) || /^\s*(?:<!doctype html|<html)/i.test(body);
+						return {code: -1, message: 'browser response ended at an unsafe URL', zpData: {},
+							__cli_security_response__: {url: resp.url, content_type: isHtml ? 'text/html' : contentType,
+								title, restricted: /访问受限|安全验证|安全校验|风险验证/.test(body)},
+							__cli_unsafe_final_url__: true};
+					}
 					if (resp.status === 403) {
 						controller.abort();
 						return {code: 36, message: 'HTTP 403 forbidden; workflow stopped', zpData: {}, __cli_platform_code__: null,
@@ -235,27 +279,6 @@ _FETCH_SCRIPT = r"""
 							__cli_rate_limit__: {retry_after: resp.headers.get('Retry-After') || ''}};
 					}
 					const body = await resp.text();
-					// Keep following redirects so the existing risk-page classification can
-					// inspect the final response, but never accept ordinary JSON from an
-					// HTTP or non-BOSS final URL.
-					let secureFinalUrl = false;
-					try {
-						const finalUrl = new URL(resp.url || '');
-						const host = finalUrl.hostname.toLowerCase().replace(/\.$/, '');
-						secureFinalUrl = finalUrl.protocol === 'https:'
-							&& (host === 'zhipin.com' || host.endsWith('.zhipin.com'));
-					} catch (_) {
-						secureFinalUrl = false;
-					}
-					if (!secureFinalUrl) {
-						const title = (body.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
-						const contentType = resp.headers.get('Content-Type') || '';
-						const isHtml = /html/i.test(contentType) || /^\s*(?:<!doctype html|<html)/i.test(body);
-						return {code: -1, message: 'browser response ended at an unsafe URL', zpData: {},
-							__cli_security_response__: {url: resp.url, content_type: isHtml ? 'text/html' : contentType,
-								title, restricted: /访问受限|安全验证|安全校验|风险验证/.test(body)},
-							__cli_unsafe_final_url__: true};
-					}
 					try {
 						const result = JSON.parse(body);
 						// __cli_* 是页面脚本与 CLI 之间的传输标记，不是平台字段。
@@ -559,6 +582,7 @@ class BrowserSession:
 
 	def _log(self, message: str) -> None:
 		"""Diagnostic channel logs: debug by default so TTY wizard stays clean."""
+		message = redact_sensitive_text(strip_control(message))
 		if self._logger is not None:
 			debug = getattr(self._logger, "debug", None)
 			if callable(debug):
@@ -572,7 +596,7 @@ class BrowserSession:
 		import os
 
 		if os.environ.get("BOSS_BROWSER_VERBOSE", "").strip() in {"1", "true", "yes", "on"}:
-			print(message, file=sys.stderr)
+			print("[browser] diagnostic emitted; configure a logger for details", file=sys.stderr)
 
 	def _ensure_started(self) -> None:
 		"""按 policy 声明的通道白名单依次尝试；耗尽即按 policy fail-closed。
@@ -780,7 +804,7 @@ class BrowserSession:
 				if self._cookies:
 					self._context.add_cookies(
 						[
-							{"name": name, "value": value, "domain": ".zhipin.com", "path": "/"}
+							{"name": name, "value": value, "domain": ".zhipin.com", "path": "/", "secure": True}
 							for name, value in self._cookies.items()
 						]
 					)
@@ -917,7 +941,7 @@ class BrowserSession:
 		self._own_page = True
 		self._context.add_cookies(
 			[
-				{"name": name, "value": value, "domain": ".zhipin.com", "path": "/"}
+				{"name": name, "value": value, "domain": ".zhipin.com", "path": "/", "secure": True}
 				for name, value in self._cookies.items()
 			]
 		)
@@ -963,6 +987,11 @@ class BrowserSession:
 	def request(
 		self, method: str, url: str, *, params: dict[str, Any] | None = None, data: dict[str, Any] | None = None
 	) -> dict[str, Any]:
+		# Fetch uses credentials, page identity headers and the current trace ID.
+		# Reject an unsafe absolute target before starting a browser or evaluating JS;
+		# the response-stage guard cannot undo credentials already sent (Issue #3531).
+		if _unsafe_initial_request_url(url):
+			return self._not_sent_response(reason="unsafe_initial_url")
 		self._ensure_started()
 		self._raise_if_security_page()
 		endpoint = endpoint_for_request(method, url)
@@ -1136,18 +1165,25 @@ class BrowserSession:
 		}
 
 	@staticmethod
-	def _not_sent_response() -> dict[str, Any]:
+	def _not_sent_response(*, reason: str | None = None) -> dict[str, Any]:
 		"""请求在写出前失败：平台侧确定没有副作用，读 / 写都可安全重试。
 
 		与 httpx 通道的 ``_UNSENT_TRANSPORT_ERRORS`` 同口径：确定未发出的失败
 		不能报成不可重放的 ``ACTION_UNCONFIRMED``（Issue #2380）。
 		"""
+		details: dict[str, Any] = {
+			"outcome": "not_sent",
+			"request_sent": False,
+			"replay_safe": True,
+		}
+		if reason is not None:
+			details["reason"] = reason
 		return {
 			"code": -1,
 			"message": "浏览器通道在请求发出前中断，平台侧未收到请求；可安全重试",
 			"zpData": {},
 			"__cli_error_code__": "NETWORK_ERROR",
-			"__cli_error_details__": {"outcome": "not_sent", "request_sent": False, "replay_safe": True},
+			"__cli_error_details__": details,
 		}
 
 	@staticmethod
@@ -1203,6 +1239,7 @@ class BrowserSession:
 		"""
 		self._require_cdp_source("evaluate_js")
 		cdp_url = self._cdp_url or self._connected_cdp_http_url or DEFAULT_CDP_URL
+		self._require_raw_cdp_account(cdp_url, "evaluate_js")
 		return _cdp_evaluate_in_chat_tab(cdp_url, script, arg)
 
 	def evaluate_js_with_chat_events(self, script: str, arg: Any = None, *, listen_ms: int = 3000) -> dict[str, Any]:
@@ -1213,6 +1250,7 @@ class BrowserSession:
 		"""
 		self._require_cdp_source("evaluate_js_with_chat_events")
 		cdp_url = self._cdp_url or self._connected_cdp_http_url or DEFAULT_CDP_URL
+		self._require_raw_cdp_account(cdp_url, "evaluate_js_with_chat_events")
 		return _cdp_evaluate_with_chat_events_in_chat_tab(cdp_url, script, arg, listen_ms=listen_ms)
 
 	def _require_cdp_source(self, api: str) -> None:
@@ -1234,6 +1272,47 @@ class BrowserSession:
 				self._policy,
 				(CHANNEL_CDP,),
 				detail=f"{api} 需要显式 --cdp-url（browser-source={self._policy.name} 不自动探测端点）",
+			)
+
+	def _require_raw_cdp_account(self, cdp_url: str, api: str) -> None:
+		"""裸 CDP 执行脚本前，确认目标聊天页上下文与本地保存的是同一账号。
+
+		``existing-browser`` 不读取本地凭据，保持原样复用语义；其余来源按本地
+		``wt2`` 与重新读取的 ``wt2`` 严格比对。读取失败、缺失或畸形都按
+		「无法确认」fail-closed，避免把脚本发给另一个账号的聊天页。
+		"""
+		if not self._policy.use_stored_credentials:
+			return
+		expected = self._cookies.get(_PRIMARY_COOKIE)
+		if not isinstance(expected, str) or not expected.strip():
+			raise BrowserSourceUnavailable(
+				self._policy,
+				(CHANNEL_CDP,),
+				detail=f"{api} 无法确认聊天页账号：本地凭据缺少有效的 wt2",
+			)
+		try:
+			actual = _read_cdp_context_wt2(cdp_url)
+		except (ChatTabCdpUnreachable, RecruiterChatTabRequired):
+			raise
+		except Exception as exc:
+			if is_request_stop(exc):
+				raise
+			raise BrowserSourceUnavailable(
+				self._policy,
+				(CHANNEL_CDP,),
+				detail=f"{api} 无法确认聊天页账号",
+			) from None
+		if not isinstance(actual, str) or not actual:
+			raise BrowserSourceUnavailable(
+				self._policy,
+				(CHANNEL_CDP,),
+				detail=f"{api} 无法确认聊天页账号：未读到有效的 zhipin.com wt2",
+			)
+		if actual != expected:
+			raise BrowserSourceUnavailable(
+				self._policy,
+				(CHANNEL_CDP,),
+				detail=f"{api} 聊天页登录账号与本地凭据不一致，拒绝执行脚本",
 			)
 
 	# ── Lifecycle ────────────────────────────────────────────────────
@@ -1348,7 +1427,9 @@ def _pick_chat_target_ws(cdp_http_url: str) -> str:
 		with _open_cdp_json(list_url) as resp:
 			tabs = _json.load(resp)
 	except Exception as exc:
-		raise ChatTabCdpUnreachable(f"cannot reach CDP at {safe_cdp_endpoint(list_url)}: {exc}") from exc
+		raise ChatTabCdpUnreachable(
+			f"cannot reach CDP at {safe_cdp_endpoint(list_url)} ({type(exc).__name__})"
+		) from None
 
 	# /json 的容器漂移（对象而非数组、数组混入非对象元素）必须在打开
 	# WebSocket 之前收口：AttributeError 会被聊天动作执行器的宽泛捕获当成
@@ -1431,14 +1512,79 @@ def _open_chat_tab_websocket(cdp_http_url: str, script: str, arg: Any) -> tuple[
 	try:
 		expression = _build_eval_expression(script, arg)
 	except (TypeError, ValueError, RecursionError) as exc:
-		raise ChatTabCdpUnreachable(f"chat tab script could not be serialized before dispatch: {exc}") from exc
+		raise ChatTabCdpUnreachable(
+			f"chat tab script could not be serialized before dispatch ({type(exc).__name__})"
+		) from None
 	try:
 		ws = _ws_client.connect(target_ws, max_size=8 * 1024 * 1024, open_timeout=5, close_timeout=1)
 	except Exception as exc:
 		if is_request_stop(exc):
 			raise
-		raise ChatTabCdpUnreachable(f"cannot open CDP websocket at {safe_cdp_endpoint(target_ws)}: {exc}") from exc
+		raise ChatTabCdpUnreachable(
+			f"cannot open CDP websocket at {safe_cdp_endpoint(target_ws)} ({type(exc).__name__})"
+		) from None
 	return ws, expression
+
+
+def _select_cdp_context_wt2(cookies: Any) -> str | None:
+	"""从 CDP Cookie 列表中提取唯一的 zhipin.com ``wt2``。
+
+	缺失、畸形、空白或同一目标上下文出现多个不同值时都返回 ``None``，
+	留给调用方按账号不可确认 fail-closed。
+	"""
+	if not isinstance(cookies, (list, tuple)):
+		return None
+	values: list[str] = []
+	for cookie in cookies:
+		if not isinstance(cookie, dict):
+			return None
+		if cookie.get("name") != _PRIMARY_COOKIE:
+			continue
+		domain = cookie.get("domain")
+		if not isinstance(domain, str) or not domain:
+			return None
+		if not _cookie_domain_matches(domain, _PRIMARY_COOKIE_DOMAIN):
+			continue
+		value = cookie.get("value")
+		if not isinstance(value, str) or not value.strip():
+			return None
+		values.append(value)
+	if not values or len(set(values)) != 1:
+		return None
+	return values[0]
+
+
+def _read_cdp_context_wt2(cdp_http_url: str) -> str | None:
+	"""读取聊天页 target 所在 CDP context 的唯一 zhipin.com ``wt2``。
+
+	通过目标页 WebSocket 发 ``Network.getCookies``；读取失败或响应畸形返回
+	``None``，由调用方按「无法确认账号」fail-closed。该函数只做本机 CDP RPC，
+	不访问平台。
+	"""
+	import websockets.sync.client as _ws_client
+
+	target_ws = _pick_chat_target_ws(cdp_http_url)
+	try:
+		with _ws_client.connect(
+			target_ws, max_size=16 * 1024 * 1024, open_timeout=5, close_timeout=1
+		) as ws:
+			ws.send(json.dumps({"id": 1, "method": "Network.getCookies"}))
+			deadline = time.monotonic() + 5.0
+			while time.monotonic() < deadline:
+				msg = json.loads(ws.recv(timeout=max(0.1, deadline - time.monotonic())))
+				if not isinstance(msg, dict) or msg.get("id") != 1:
+					continue
+				if msg.get("error"):
+					return None
+				result = msg.get("result")
+				if not isinstance(result, dict):
+					return None
+				return _select_cdp_context_wt2(result.get("cookies"))
+	except Exception as exc:
+		if is_request_stop(exc):
+			raise
+		return None
+	return None
 
 
 def _cdp_evaluate_in_chat_tab(cdp_http_url: str, script: str, arg: Any) -> Any:
@@ -1477,16 +1623,14 @@ def _cdp_evaluate_in_chat_tab(cdp_http_url: str, script: str, arg: Any) -> Any:
 				continue
 			err = msg.get("error")
 			if err:
-				raise RuntimeError(f"CDP Runtime.evaluate error: {err}")
+				raise RuntimeError("CDP Runtime.evaluate failed")
 			result = msg.get("result", {}).get("result", {})
 			if "value" in result:
 				return result["value"]
 			# Exception in JS side
 			exc_details = msg.get("result", {}).get("exceptionDetails")
 			if exc_details:
-				raise RuntimeError(
-					f"JS exception: {exc_details.get('text')} — {exc_details.get('exception', {}).get('description', '')[:300]}"
-				)
+				raise RuntimeError("JavaScript evaluation failed")
 			return result
 		raise RuntimeError("CDP Runtime.evaluate timed out after 30s")
 
@@ -1752,14 +1896,11 @@ def _cdp_evaluate_with_chat_events_in_chat_tab(
 			if msg_id == 2:
 				err = msg.get("error")
 				if err:
-					raise RuntimeError(f"CDP Runtime.evaluate error: {err}")
+					raise RuntimeError("CDP Runtime.evaluate failed")
 				result = msg.get("result", {}).get("result", {})
 				exc_details = msg.get("result", {}).get("exceptionDetails")
 				if exc_details:
-					raise RuntimeError(
-						f"JS exception: {exc_details.get('text')} — "
-						f"{exc_details.get('exception', {}).get('description', '')[:300]}"
-					)
+					raise RuntimeError("JavaScript evaluation failed")
 				eval_value = result.get("value", result)
 				eval_done = True
 				listen_deadline = time.monotonic() + min(max(listen_ms, 0), _EVALUATE_TIMEOUT_MS) / 1000.0

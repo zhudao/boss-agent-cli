@@ -40,6 +40,7 @@ from boss_agent_cli.api.zhipin_errors import (
 	raise_platform_risk_response,
 	response_message,
 )
+from boss_agent_cli.output import redact_sensitive, redact_sensitive_text
 
 _OPEN_CLIENTS, _close_open_clients = make_client_registry()
 
@@ -53,6 +54,39 @@ CHAT_ACTION_BASE_REQUESTS = 4
 CHAT_ACTION_HISTORY_RETRY_ATTEMPTS = len(_EXCHANGE_HISTORY_RETRY_DELAYS_S)
 #: 聊天页动作在平台请求层面的最坏请求数（4 段 + 3 次确认重读）。
 CHAT_ACTION_MAX_REQUESTS = CHAT_ACTION_BASE_REQUESTS + CHAT_ACTION_HISTORY_RETRY_ATTEMPTS
+
+_CHAT_FAILURE_SENSITIVE_TEXT = re.compile(
+	r"(?P<key>security[_-]?id)(?P<quote>['\"]?)(?P<sep>\s*[:=]\s*)(?P<value>[^\s,;\]}\uFF0C\u3002\uff1b\uff09]+)",
+	re.IGNORECASE,
+)
+_CHAT_FAILURE_SENSITIVE_KEYS = frozenset({"securityid", "security_id"})
+
+
+def _redact_chat_failure_value(value: Any) -> Any:
+	"""Redact free text and rotating contact identifiers in failure diagnostics."""
+	value = redact_sensitive(value)
+	if isinstance(value, dict):
+		def _key_name(key: Any) -> str:
+			try:
+				return str(key).lower().replace("-", "_")
+			except (TypeError, ValueError):
+				return ""
+
+		return {
+			key: "[REDACTED]"
+			if _key_name(key) in _CHAT_FAILURE_SENSITIVE_KEYS
+			else _redact_chat_failure_value(item)
+			for key, item in value.items()
+		}
+	if isinstance(value, list):
+		return [_redact_chat_failure_value(item) for item in value]
+	if isinstance(value, tuple):
+		return [_redact_chat_failure_value(item) for item in value]
+	if isinstance(value, str):
+		return _CHAT_FAILURE_SENSITIVE_TEXT.sub(
+		r"\g<key>\g<quote>\g<sep>[REDACTED]", redact_sensitive_text(value)
+		)
+	return value
 
 
 def _mark_request_not_sent(exc: BaseException) -> None:
@@ -108,7 +142,7 @@ const switchConversation = async (friendData, targetFriendId, switchTimeoutMs, r
 		geekList.geekClick(friendData);
 		log.push('geekClick called');
 	} catch (e) {
-		return {ok: false, error: 'geekClick threw: ' + e.message, log};
+		return {ok: false, error: 'geekClick threw', log};
 	}
 
 	const deadline = Date.now() + switchTimeoutMs;
@@ -447,7 +481,7 @@ if (editor.conversationLoading$) {
 }
 editor.draft[editor.uniqueId] = args.content;
 input.innerHTML = escaped;
-try { editor.handleKeyup({ key: '', keyCode: 0, preventDefault: () => {}, stopPropagation: () => {} }); } catch (e) { log.push('handleKeyup threw: ' + e.message); }
+try { editor.handleKeyup({ key: '', keyCode: 0, preventDefault: () => {}, stopPropagation: () => {} }); } catch (e) { log.push('handleKeyup threw'); }
 // 页面在自己的 input 回调里异步清 disabled：固定等 150ms 在慢页面/慢机器上会
 // 误判为「编辑器不可用」并放弃发送。改为有上限的轮询，仍不强制清除 disabled。
 const readyStartedAt = Date.now();
@@ -467,7 +501,7 @@ try {
 	const ret = editor.sendText();
 	log.push('sendText returned ' + (ret === undefined ? 'undefined' : String(ret)));
 } catch (e) {
-	return {ok: false, error: 'sendText threw: ' + e.message, log};
+	return {ok: false, error: 'sendText threw', log};
 }
 await sleep(args.postSendUiWaitMs);
 return {ok: true, log};
@@ -503,7 +537,7 @@ try {
 } catch (e) {
 	// handleExChange 抛错时请求可能已经发出：不能当成「确定未发送」的普通失败，
 	// 自动化会把它放回 pending 并在下一轮重发（Issue #990）。
-	return {ok: false, action_interrupted: true, error: 'handleExChange threw: ' + e.message, log, componentName: args.componentName};
+	return {ok: false, action_interrupted: true, error: 'handleExChange threw', log, componentName: args.componentName};
 }
 
 await sleep(args.preConfirmUiWaitMs);
@@ -784,7 +818,7 @@ class BossRecruiterClient(_BaseHttpClient):
 				"ok": False,
 				"error": "browser action interrupted; outcome unknown",
 				"action_interrupted": True,
-				"log": [f"EXCEPTION {type(exc).__name__}: {exc}"],
+				"log": [f"EXCEPTION {type(exc).__name__}"],
 			}, []
 		result = capture.get("value") if isinstance(capture, dict) else capture
 		events = cast("list[dict[str, Any]]", capture.get("events", []) if isinstance(capture, dict) else [])
@@ -1035,7 +1069,7 @@ class BossRecruiterClient(_BaseHttpClient):
 					payload[key] = result[key]
 		if extra:
 			payload.update(extra)
-		return payload
+		return cast(dict[str, Any], _redact_chat_failure_value(payload))
 
 	@staticmethod
 	def _page_error_message(result: Any) -> str:
@@ -1094,15 +1128,27 @@ class BossRecruiterClient(_BaseHttpClient):
 			if key in payload
 		}
 		if platform_response is not None:
-			preserved: dict[str, Any] = dict(platform_response)
+			preserved: dict[str, Any] = {}
+			for key in (
+				"code",
+				"message",
+				"msg",
+				"error",
+				"__cli_error_code__",
+				"__cli_endpoint_hint__",
+			):
+				if key in platform_response:
+					preserved[key] = _redact_chat_failure_value(platform_response[key])
 			if not any(key in preserved for key in ("message", "msg", "error")):
-				preserved["message"] = message
-			existing_details = preserved.get("__cli_error_details__")
+				preserved["message"] = _redact_chat_failure_value(message)
+			existing_details = _redact_chat_failure_value(platform_response.get("__cli_error_details__"))
 			preserved["__cli_error_details__"] = {
 				**(existing_details if isinstance(existing_details, dict) else {}),
-				**details,
+				**_redact_chat_failure_value(details),
 			}
 			return preserved
+		message = _redact_chat_failure_value(message)
+		payload = _redact_chat_failure_value(payload)
 		response: dict[str, Any] = {
 			"code": -1,
 			"message": message,
