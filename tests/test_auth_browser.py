@@ -12,6 +12,7 @@ from boss_agent_cli.auth.browser import (
 	_NETWORKIDLE_GRACE_MS,
 	_is_cookie_domain,
 	_find_logged_in_context,
+	_unique_primary_cookie,
 	_raise_if_security_page,
 	_safe_user_agent,
 	_find_zhipin_page,
@@ -147,6 +148,28 @@ def test_login_via_cdp_raises_when_final_cookie_read_fails(mock_sleep, mock_prob
 
 	with patch("boss_agent_cli.auth.browser.sync_playwright", return_value=mock_launcher):
 		with pytest.raises(RuntimeError):
+			login_via_cdp(timeout=1, platform="zhipin")
+
+
+@patch("boss_agent_cli.auth.browser.probe_cdp", return_value="ws://localhost/devtools/browser")
+@patch("boss_agent_cli.auth.browser.time.sleep", return_value=None)
+def test_login_via_cdp_refuses_conflicting_final_wt2_snapshot(mock_sleep, mock_probe_cdp):
+	context = MagicMock()
+	context.pages = []
+	unique = [{"name": "wt2", "value": "account-a", "domain": ".zhipin.com"}]
+	conflicting = [
+		{"name": "wt2", "value": "account-a", "domain": ".zhipin.com", "path": "/"},
+		{"name": "wt2", "value": "account-b", "domain": "www.zhipin.com", "path": "/wapi"},
+	]
+	context.cookies.side_effect = [unique, unique, conflicting]
+	mock_launcher, _, mock_page = _mock_cdp_playwright(context)
+	mock_page.evaluate.return_value = "UA"
+
+	with (
+		patch("boss_agent_cli.auth.browser.sync_playwright", return_value=mock_launcher),
+		patch("boss_agent_cli.auth.browser._extract_stoken", return_value="page-stoken"),
+	):
+		with pytest.raises(RuntimeError, match="主 Cookie 不唯一"):
 			login_via_cdp(timeout=1, platform="zhipin")
 
 
@@ -456,6 +479,99 @@ def test_find_logged_in_context_rejects_malformed_cookie_without_fallback() -> N
 		)
 
 	other_account.cookies.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_find_logged_in_context_rejects_different_accounts_across_contexts(reverse: bool) -> None:
+	first_account = MagicMock()
+	first_account.cookies.return_value = [
+		{"name": "wt2", "value": "account-a", "domain": ".zhipin.com"}
+	]
+	second_account = MagicMock()
+	second_account.cookies.return_value = [
+		{"name": "wt2", "value": "account-b", "domain": ".zhipin.com"}
+	]
+	contexts = [first_account, second_account]
+	if reverse:
+		contexts.reverse()
+
+	with pytest.raises(ValueError, match="不同账号"):
+		_find_logged_in_context(contexts, cookie_domain="zhipin.com", success_cookie="wt2")
+
+	first_account.cookies.assert_called_once()
+	second_account.cookies.assert_called_once()
+
+
+def test_find_logged_in_context_accepts_same_account_in_multiple_contexts() -> None:
+	first_account = MagicMock()
+	first_account.cookies.return_value = [
+		{"name": "wt2", "value": "account-a", "domain": ".zhipin.com"}
+	]
+	second_account = MagicMock()
+	second_account.cookies.return_value = [
+		{"name": "wt2", "value": "account-a", "domain": ".zhipin.com"}
+	]
+
+	context, index, fingerprint = _find_logged_in_context(
+		[first_account, second_account], cookie_domain="zhipin.com", success_cookie="wt2"
+	)
+
+	assert context is first_account
+	assert index == 0
+	assert fingerprint
+	first_account.cookies.assert_called_once()
+	second_account.cookies.assert_called_once()
+
+
+@patch("boss_agent_cli.auth.browser.probe_cdp", return_value="ws://localhost/devtools/browser")
+def test_login_via_cdp_stops_on_different_accounts_across_contexts(mock_probe_cdp) -> None:
+	first_account = MagicMock()
+	first_account.pages = []
+	first_account.cookies.return_value = [
+		{"name": "wt2", "value": "account-a", "domain": ".zhipin.com"}
+	]
+	second_account = MagicMock()
+	second_account.pages = []
+	second_account.cookies.return_value = [
+		{"name": "wt2", "value": "account-b", "domain": ".zhipin.com"}
+	]
+	mock_browser = MagicMock()
+	mock_browser.contexts = [first_account, second_account]
+	mock_launcher = MagicMock()
+	mock_launcher.start.return_value.chromium.connect_over_cdp.return_value = mock_browser
+
+	with patch("boss_agent_cli.auth.browser.sync_playwright", return_value=mock_launcher):
+		with pytest.raises(ValueError, match="不同账号"):
+			login_via_cdp(timeout=1)
+
+	first_account.new_page.assert_not_called()
+	second_account.new_page.assert_not_called()
+	mock_launcher.start.return_value.stop.assert_called_once()
+
+
+@pytest.mark.parametrize(
+	("cookies", "expected"),
+	[
+		([
+			{"name": "wt2", "value": "account-a", "domain": ".zhipin.com", "path": "/"},
+			{"name": "wt2", "value": "account-a", "domain": "www.zhipin.com", "path": "/wapi"},
+		], "account-a"),
+		([
+			{"name": "wt2", "value": "account-a", "domain": ".zhipin.com", "path": "/"},
+			{"name": "wt2", "value": "account-b", "domain": "www.zhipin.com", "path": "/wapi"},
+		], None),
+		([ {"name": "wt2", "value": "", "domain": ".zhipin.com"} ], None),
+		([], ""),
+	],
+)
+def test_unique_primary_cookie_snapshot_requires_one_consistent_value(cookies, expected) -> None:
+	context = MagicMock()
+	context.cookies.return_value = cookies
+
+	_matching, value = _unique_primary_cookie(context, cookie_domain="zhipin.com", success_cookie="wt2")
+
+	assert _matching == cookies
+	assert value == expected
 
 
 def test_find_zhipin_page_rejects_http_tabs() -> None:
@@ -821,6 +937,33 @@ def test_probe_reused_session_skips_non_zhipin_and_evaluate_failure():
 	assert _probe_reused_session(page, platform="zhipin") == "unverified"
 
 
+def test_probe_reused_session_redacts_control_characters_in_logger(monkeypatch):
+	from boss_agent_cli.auth.browser import _probe_reused_session
+
+	page = MagicMock()
+	page.evaluate.side_effect = RuntimeError("\x1b]0;spoof\x07 token=abc123\x00")
+	with patch("boss_agent_cli.auth.browser._logger") as logger:
+		assert _probe_reused_session(page, platform="zhipin") == "unverified"
+	message = logger.debug.call_args.args[1]
+	assert message == "]0;spoof token=[REDACTED]"
+	assert "\x1b" not in message and "\x07" not in message and "\x00" not in message
+
+
+def test_capture_identity_redacts_control_characters_in_logger(monkeypatch):
+	from boss_agent_cli.auth.browser import _capture_identity_from_probe_page
+
+	page = MagicMock()
+	page.url = ""
+	page.goto.side_effect = RuntimeError("\x1b[31m token=abc123\x1b[0m\x00")
+	context = MagicMock()
+	context.new_page.return_value = page
+	with patch("boss_agent_cli.auth.browser._logger") as logger:
+		assert _capture_identity_from_probe_page(context, HOME_URL) == {}
+	message = logger.info.call_args.args[1]
+	assert message == "[31m token=[REDACTED]"
+	assert "\x1b" not in message and "\x00" not in message
+
+
 @pytest.mark.parametrize("jar_stoken", [None, "stale-stoken"])
 @patch("boss_agent_cli.auth.browser.probe_cdp", return_value="ws://localhost/devtools/browser")
 @patch("boss_agent_cli.auth.browser.time.sleep", return_value=None)
@@ -1061,3 +1204,25 @@ def test_browser_diag_preserves_message_when_verbose_off(monkeypatch, capsys):
 	monkeypatch.delenv("BOSS_BROWSER_VERBOSE", raising=False)
 	_browser_diag("导航失败 token=abc123")
 	assert capsys.readouterr().err == ""
+
+
+def test_browser_diag_strips_control_characters_before_logger(monkeypatch):
+	"""诊断写入 logger 前剥离 ESC/OSC/CSI/C0，避免控制序列进入日志。"""
+	monkeypatch.delenv("BOSS_BROWSER_VERBOSE", raising=False)
+	message = "导航\x1b]0;spoof\x07\x1b[2J\x00失败 token=abc123"
+	with patch("boss_agent_cli.auth.browser._logger") as logger:
+		_browser_diag(message)
+	cleaned = logger.debug.call_args.args[0]
+	assert cleaned == "导航]0;spoof[2J失败 token=[REDACTED]"
+	assert all(ord(char) >= 0x20 or char in "\t\n" for char in cleaned)
+
+
+def test_browser_diag_strips_control_characters_from_verbose_stderr(monkeypatch, capsys):
+	"""verbose stderr 同样不允许外部页面文本注入终端控制序列。"""
+	monkeypatch.setenv("BOSS_BROWSER_VERBOSE", "1")
+	_browser_diag("导航\x1b]8;;https://evil.example\x07链接\x1b[31m token=abc123\x1b[0m")
+	err = capsys.readouterr().err
+	assert "\x1b" not in err
+	assert "\x07" not in err
+	assert "abc123" not in err
+	assert "[REDACTED]" in err

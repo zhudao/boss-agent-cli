@@ -89,6 +89,19 @@ __all__ = [
 	"server",
 ]
 
+
+class _DuplicateJsonKeyError(ValueError):
+	"""拒绝无法无歧义解释的重复 JSON 对象键。"""
+
+
+def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+	result: dict[str, Any] = {}
+	for key, value in pairs:
+		if key in result:
+			raise _DuplicateJsonKeyError("duplicate JSON object key")
+		result[key] = value
+	return result
+
 if TYPE_CHECKING:
 	# SSE / HTTP 传输是可选路径，starlette 与 session manager 只在对应工厂函数里
 	# 惰性导入；这里仅为类型标注引入，不影响 stdio 传输的启动开销。
@@ -878,6 +891,7 @@ def _spawn_failure(args: tuple[str, ...], exc: OSError) -> dict[str, Any]:
 
 
 _CLI_ENVELOPE_KEYS = frozenset({"ok", "schema_version", "command", "data", "pagination", "error", "hints"})
+_CLI_ERROR_KEYS = frozenset({"code", "message", "recoverable", "recovery_action", "details"})
 
 
 def _is_cli_envelope(payload: dict[str, Any], returncode: int | None) -> bool:
@@ -888,6 +902,8 @@ def _is_cli_envelope(payload: dict[str, Any], returncode: int | None) -> bool:
 	ok = payload["ok"]
 	if returncode is not None and returncode != (0 if ok else 1):
 		return False
+	if payload["pagination"] is not None and not isinstance(payload["pagination"], dict):
+		return False
 	error = payload["error"]
 	if ok:
 		return error is None and (payload["hints"] is None or isinstance(payload["hints"], dict))
@@ -895,19 +911,54 @@ def _is_cli_envelope(payload: dict[str, Any], returncode: int | None) -> bool:
 		return False
 	if not isinstance(error, dict):
 		return False
+	if not _valid_cli_error_metadata(error):
+		return False
 	code = error.get("code")
 	message = error.get("message")
-	recovery_action = error.get("recovery_action")
 	details = error.get("details")
 	return (
 		isinstance(code, str)
 		and bool(code.strip())
 		and isinstance(message, str)
-		and type(error.get("recoverable")) is bool
-		and "recovery_action" in error
-		and (recovery_action is None or (isinstance(recovery_action, str) and bool(recovery_action.strip())))
 		and ("details" not in error or isinstance(details, dict))
 	)
+
+
+def _valid_cli_error_metadata(error: dict[str, Any]) -> bool:
+	if not set(error).issubset(_CLI_ERROR_KEYS):
+		return False
+	code = error.get("code")
+	spec = ERROR_CODES.get(code) if isinstance(code, str) else None
+	if spec is None or type(error.get("recoverable")) is not bool:
+		return False
+	if spec.get("replay_safe") is False and error["recoverable"] is not False:
+		return False
+	recovery_action = error.get("recovery_action")
+	if not isinstance(recovery_action, str) or not recovery_action.strip():
+		return False
+	details = error.get("details")
+	if not isinstance(details, dict):
+		return spec.get("replay_safe") is not False
+	if spec.get("replay_safe") is False:
+		replay_safe = details.get("replay_safe")
+		if type(replay_safe) is not bool:
+			return False
+		if replay_safe is True:
+			if details.get("request_sent") is not False:
+				return False
+			if details.get("outcome_unknown") is not False:
+				return False
+			if code == "LOCAL_STATE_WRITE_FAILED" and any(
+				details.get(key) is True for key in ("sent", "applied", "greeted")
+			):
+				return False
+	if "outcome_unknown" in details:
+		outcome_unknown = details["outcome_unknown"]
+		if type(outcome_unknown) is not bool:
+			return False
+		if outcome_unknown is True and error["recoverable"]:
+			return False
+	return True
 
 
 def _supported_child(args: tuple[str, ...], payload: dict[str, Any]) -> bool:
@@ -952,7 +1003,7 @@ def _parse_cli_output(
 	args: tuple[str, ...], stdout: str, stderr: str, *, returncode: int | None = None, may_write: bool = True,
 ) -> dict[str, Any]:
 	try:
-		parsed = json.loads(stdout)
+		parsed = json.loads(stdout, object_pairs_hook=_json_object_without_duplicate_keys)
 	except (ValueError, RecursionError):
 		# 超长整数抛裸 ValueError、超深嵌套抛 RecursionError，都不是
 		# JSONDecodeError；逃逸出去会让 handler 抛异常而不是返回信封（Issue #1942）。

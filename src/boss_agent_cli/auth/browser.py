@@ -29,6 +29,7 @@ from boss_agent_cli.auth.identity import account_fingerprint
 from boss_agent_cli.auth.login_diagnostics import login_diagnostic
 from boss_agent_cli.auth.page_identity import PageIdentityCapture
 from boss_agent_cli.output import redact_sensitive_text
+from boss_agent_cli.services.text_files import strip_control
 
 if TYPE_CHECKING:
 	from boss_agent_cli.api.client import PlatformRiskError
@@ -190,7 +191,7 @@ def _probe_reused_session(page: Any, *, platform: str) -> str:
 	except PlatformRiskError:
 		raise
 	except Exception as exc:  # evaluate 本身失败（页面被关等）：无法验证，不阻断
-		_logger.debug("复用登录态探测 evaluate 失败: %s", redact_sensitive_text(str(exc)))
+		_logger.debug("复用登录态探测 evaluate 失败: %s", strip_control(redact_sensitive_text(str(exc))))
 		# evaluate 失败也可能是页面刚被重定向到安全验证页（执行上下文销毁）。风控是
 		# 硬边界：先复查当前页面，再按 unverified 收口（Issue #2301）。
 		try:
@@ -255,21 +256,52 @@ def _matching_cookies(context: Any, *, cookie_domain: str) -> list[dict[str, Any
 	return [cookie for cookie in context.cookies() if _is_cookie_domain(cookie.get("domain", ""), cookie_domain)]
 
 
+def _unique_primary_cookie(
+	context: Any, *, cookie_domain: str, success_cookie: str
+) -> tuple[list[dict[str, Any]], str | None]:
+	"""Return matching cookies and the unique non-empty primary value, if present."""
+	cookies = _matching_cookies(context, cookie_domain=cookie_domain)
+	values = {
+		cookie.get("value")
+		for cookie in cookies
+		if cookie.get("name") == success_cookie and isinstance(cookie.get("value"), str) and cookie["value"].strip()
+	}
+	invalid = any(
+		cookie.get("name") == success_cookie
+		and (not isinstance(cookie.get("value"), str) or not cookie["value"].strip())
+		for cookie in cookies
+	)
+	if invalid or len(values) > 1:
+		return cookies, None
+	return cookies, next(iter(values)) if values else ""
+
+
 def _find_logged_in_context(
 	contexts: list[Any], *, cookie_domain: str, success_cookie: str
 ) -> tuple[Any | None, int, str]:
 	"""跨所有 browser context 搜索非空成功 cookie。
 
 	返回 ``(匹配的 context, 其序号 index, 成功 cookie 的不可逆指纹)``；未命中返回
-	``(None, -1, "")``。指纹用于多 context 账号歧义时让用户区分选中的是哪个账号
+	``(None, -1, "")``。指纹用于多个 context 持有同一账号时让用户区分选中的是哪个 context
 	（见 ``_account_fingerprint``）。cookie 一律由调用方在导航后重读，不在此处返回
 	早期快照，避免调用方误用过期值。
 	"""
+	conflict_seen = False
+	matches: list[tuple[Any, int, str]] = []
 	for index, context in enumerate(contexts):
-		cookies = _matching_cookies(context, cookie_domain=cookie_domain)
-		for cookie in cookies:
-			if cookie.get("name") == success_cookie and cookie.get("value"):
-				return context, index, _account_fingerprint(cookie["value"])
+		_cookies, value = _unique_primary_cookie(context, cookie_domain=cookie_domain, success_cookie=success_cookie)
+		if value is None:
+			conflict_seen = True
+			continue
+		if value:
+			matches.append((context, index, value))
+	if conflict_seen:
+		raise ValueError("CDP 浏览器 context 中的登录 Cookie 无法唯一确认，拒绝复用")
+	if len({value for _context, _index, value in matches}) > 1:
+		raise ValueError("CDP 浏览器 context 中存在不同账号的登录 Cookie，拒绝复用")
+	if matches:
+		context, index, value = matches[0]
+		return context, index, _account_fingerprint(value)
 	return None, -1, ""
 
 
@@ -287,7 +319,7 @@ def _browser_diag(message: str) -> None:
 	"""Diagnostic browser messages: debug by default; stderr only when BOSS_BROWSER_VERBOSE=1."""
 	# 诊断文本先过统一脱敏边界，再进 stdlib logger 与 stderr：即使未来有人把
 	# 凭据形态的值拼进诊断，也不会绕过全项目一致的 redact_sensitive_text 口径。
-	message = redact_sensitive_text(message)
+	message = strip_control(redact_sensitive_text(message))
 	_logger.debug(message)
 	if os.environ.get("BOSS_BROWSER_VERBOSE", "").strip() in {"1", "true", "yes", "on"}:
 		print(message, file=sys.stderr)
@@ -778,9 +810,7 @@ def login_via_cdp(
 	try:
 		_raise_if_security_page(page, is_cdp=True)
 		if already_logged_in:
-			# 多 context 账号歧义：复用的是「第一个带登录态的 context」，选中哪个取决于
-			# browser.contexts 顺序，用户看不到也控制不了。打出 context 序号 + 账号指纹
-			# （cookie 值的不可逆哈希前缀），让用户能区分选中的是不是目标账号。
+			# 多个 context 持有同一账号时，复用第一个并输出 context 序号与不可逆账号指纹。
 			print(
 				f"[boss] 检测到 CDP Chrome 已登录，正在复用现有登录态"
 				f"（context {ctx_index + 1}/{len(all_contexts)}，账号指纹 {ctx_account_fp}）...",
@@ -812,8 +842,10 @@ def login_via_cdp(
 				_raise_if_security_page(page, is_cdp=True)
 				# 裸 ctx.cookies() 让异常传播：轮询中途 CDP target 死掉时立即报真实连接错误，
 				# 而不是被吞成 [] 继续空转到超时，误报成「扫码超时」（与最终读取同一规则）。
-				cookies = [c for c in ctx.cookies() if _is_cookie_domain(c.get("domain", ""), cookie_domain)]
-				if any(c.get("name") == success_cookie and c.get("value") for c in cookies):
+				_cookies, primary_value = _unique_primary_cookie(
+					ctx, cookie_domain=cookie_domain, success_cookie=success_cookie
+				)
+				if primary_value:
 					print("[boss] 已识别到扫码确认，正在校验并保存凭证…", file=sys.stderr)
 					break
 				if i > 0 and i % 15 == 0:
@@ -877,10 +909,10 @@ def login_via_cdp(
 		# 页面提取前记录主 Cookie，后面只有同一账号才可使用页面来源的 stoken。
 		# 不能用吞异常的 _matching_cookies：CDP 断连必须传播，不能当成空快照继续。
 		stage = "read_credentials"
-		all_cookies = {
-			c["name"]: c["value"] for c in ctx.cookies() if _is_cookie_domain(c.get("domain", ""), cookie_domain)
-		}
-		primary_before = _credential_string(all_cookies.get(success_cookie))
+		initial_cookies, primary_before = _unique_primary_cookie(
+			ctx, cookie_domain=cookie_domain, success_cookie=success_cookie
+		)
+		all_cookies = {c["name"]: c["value"] for c in initial_cookies}
 		if not primary_before:
 			raise RuntimeError(f"登录态校验失败：最终读取未拿到主 cookie（{success_cookie}），凭证不落盘")
 		page_stoken = ""
@@ -901,13 +933,15 @@ def login_via_cdp(
 		# 这之后才是最终快照；裸读取使 CDP 断连失败，绝不保存早期快照。
 		_raise_if_security_page(page, is_cdp=True)
 		try:
-			all_cookies = {
-				c["name"]: c["value"] for c in ctx.cookies() if _is_cookie_domain(c.get("domain", ""), cookie_domain)
-			}
+			final_cookies, primary_after = _unique_primary_cookie(
+				ctx, cookie_domain=cookie_domain, success_cookie=success_cookie
+			)
+			all_cookies = {c["name"]: c["value"] for c in final_cookies}
 		finally:
 			# 本机 Cookie 读取也会驱动页面事件；风险优先于缺失凭据或读取错误。
 			_raise_if_security_page(page, is_cdp=True)
-		primary_after = _credential_string(all_cookies.get(success_cookie))
+		if primary_after is None:
+			raise RuntimeError("登录态校验失败：最终读取的主 Cookie 不唯一，凭证不落盘")
 		if not primary_after:
 			raise RuntimeError(f"登录态校验失败：最终读取未拿到主 cookie（{success_cookie}），凭证不落盘")
 		stoken = ""
@@ -977,7 +1011,7 @@ def _capture_identity_from_probe_page(ctx: Any, home_url: str, *, existing: Any 
 				raise
 			except Exception:
 				pass
-		_logger.info("未能采集页面身份头（token/zp_token）：%s", redact_sensitive_text(str(exc)))
+		_logger.info("未能采集页面身份头（token/zp_token）：%s", strip_control(redact_sensitive_text(str(exc))))
 		return {}
 	finally:
 		if capture is not None:
@@ -1230,26 +1264,21 @@ def refresh_stoken_via_cdp(
 		for existing_context in contexts:
 			for existing_page in existing_context.pages:
 				_raise_if_security_page(existing_page, is_cdp=True)
-		ctx: BrowserContext | None
+		ctx: BrowserContext | None = None
 		if expected_wt2 is not None:
-			ctx = None
+			matching_contexts: list[BrowserContext] = []
+			invalid_context_seen = False
 			for existing_context in contexts:
-				cookies = _matching_cookies(existing_context, cookie_domain="zhipin.com")
-				values = [
-					cookie.get("value")
-					for cookie in cookies
-					if cookie.get("name") == "wt2"
-				]
-				if (
-					values
-					and all(isinstance(value, str) and value.strip() for value in values)
-					and len(set(values)) == 1
-					and values[0] == expected_wt2
-				):
-					ctx = existing_context
-					break
-			if ctx is None:
-				reject("CDP 未找到与本地凭据一致且可确认账号的 context，拒绝刷新 stoken")
+				_cookies, value = _unique_primary_cookie(
+					existing_context, cookie_domain="zhipin.com", success_cookie="wt2"
+				)
+				if value is None:
+					invalid_context_seen = True
+				elif value == expected_wt2:
+					matching_contexts.append(existing_context)
+			if invalid_context_seen or len(matching_contexts) != 1:
+				reject("CDP 未找到唯一且与本地凭据一致的 context，拒绝刷新 stoken")
+			ctx = matching_contexts[0]
 		else:
 			if policy is not None and not contexts and not policy.may_create_context:
 				raise BrowserSourceUnavailable(
@@ -1271,6 +1300,12 @@ def refresh_stoken_via_cdp(
 				):
 					stoken = cookie.get("value", "")
 					break
+		if expected_wt2 is not None:
+			_cookies, refreshed_wt2 = _unique_primary_cookie(
+				ctx, cookie_domain="zhipin.com", success_cookie="wt2"
+			)
+			if refreshed_wt2 != expected_wt2:
+				reject("CDP 刷新期间 context 登录账号发生变化，拒绝保存 stoken")
 	finally:
 		if page is not None:
 			with suppress(Exception):

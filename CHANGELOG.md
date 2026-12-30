@@ -4,13 +4,50 @@
 
 ## [Unreleased]
 
+
+## [4.2.26] - 2026-12-30
+
+[4.2.26 发行说明 / Release notes](docs/releases/4.2.26.md)
+
+### Fixed
+
+- 认证浏览器诊断日志清理 ESC/OSC/CSI/C0/C1 控制字符，同时保留凭据脱敏。
+- MCP 子 CLI 错误信封拒绝非对象 `pagination` 和未知 `error` 顶层字段，保留 `details` 扩展。
+- MCP 子 CLI 拒绝任意层级的重复 JSON 对象键，避免错误码或重放安全字段被后值覆盖。
+- MCP 错误信封要求不可重放错误的安全覆盖明确证明结果未知为 false，并拒绝与本地写入成功证据矛盾的可重放标记。
+- CDP 登录复用在多个浏览器 context 存在不同 `wt2` 时拒绝选择，消除 context 顺序导致的账号混淆。
+- CLI 本地文件读写失败不再在错误消息中回显操作系统异常文本或本机路径。
+- CDP stoken 刷新在返回前复核 context 登录账号，检测换号或歧义时拒绝保存。
+- MCP 子 CLI 对登记为不可安全重放的错误拒绝伪造 `recoverable=true`，避免结果未知错误被自动重试。
+
+- stoken 刷新使用短提交 CAS，避免陈旧刷新结果覆盖并发登录或退出登录态。
+- stoken 刷新使用独立协调锁串行化浏览器阶段，并在等待后复核完整会话，避免重复刷新和注销态复活。
+- 登录、Chrome/cURL 导入和登出遇刷新锁争用时统一返回 `REQUEST_BUDGET_EXHAUSTED`，并标明请求未发送。
+
+## [4.2.25] - 2026-12-29
+
+[4.2.25 发行说明 / Release notes](docs/releases/4.2.25.md)
+
 ### Fixed
 
 - doctor 的 CDP 诊断不再输出 WebSocket path 或 query token。
 - doctor live probe 普通失败详情不再回显求职者或招聘者接口的原始平台消息。
 - MCP CLI 错误恢复性现在遵循错误码登记表，结果未知时继续收紧为不可恢复。
+- MCP 子 CLI 错误信封拒绝未登记错误码、非法恢复元数据和伪布尔结果标记，同时保留合法的上下文恢复性覆盖。
+- MCP 子 CLI 错误信封校验登记为不可安全重放的错误标记；仅当 `request_sent=false` 且 `outcome_unknown=false` 明确证明未发送时，才接受上下文覆盖的 `replay_safe=true`。
 - CDP / JavaScript 诊断不再回显原始页面或协议异常文本。
+- 招聘者聊天失败诊断仅保留稳定错误字段并脱敏自由文本，避免 Python API 返回原始平台响应。
+- 浏览器请求在启动浏览器或发送凭据前拒绝不安全的绝对目标地址。
+- 浏览器复用上下文时拒绝冲突的重复 `wt2` Cookie，消除账号判断的顺序依赖。
+- stoken 刷新只复用唯一且与本地 `wt2` 匹配的 CDP context；多 context 歧义或 Cookie 冲突时停止刷新，避免跨账号写回 stoken。
+- CDP 登录导入与最终凭证快照要求 `wt2` 唯一一致，避免重复 Cookie 导致账号混淆或错误落盘。
+- 向导对无法在当前 workflow 内修复的确定性参数错误停止自动重试。
+- Pages 发布工作流只允许从 `master` 分支部署公开演示内容。
 - 发版工作流把稳定版 GHCR latest 与 GitHub Release latest 晋升改为串行选择已公开的最高稳定 SemVer，避免并行旧 run 回退默认版本。
+
+### Changed
+
+- 推广文案修正平台/AI API 显式出网范围，并移除未经验证的市场唯一性断言。
 
 ## [4.2.24] - 2026-12-29
 

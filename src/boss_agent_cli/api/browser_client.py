@@ -741,6 +741,7 @@ class BrowserSession:
 			cookies = self._context.cookies()
 			if not isinstance(cookies, (list, tuple)):
 				return None
+			values: set[str] = set()
 			for cookie in cookies:
 				if not isinstance(cookie, dict):
 					return None
@@ -754,7 +755,11 @@ class BrowserSession:
 				value = cookie.get("value")
 				if not isinstance(value, str) or not value:
 					return None
-				return value
+				values.add(value)
+			if len(values) > 1:
+				return None
+			if values:
+				return next(iter(values))
 		except Exception as exc:  # pragma: no cover - 取决于实时 CDP 状态
 			self._log(f"[boss] 读取复用 context 的 cookie 失败：{type(exc).__name__}")
 			return None
@@ -987,11 +992,13 @@ class BrowserSession:
 	def request(
 		self, method: str, url: str, *, params: dict[str, Any] | None = None, data: dict[str, Any] | None = None
 	) -> dict[str, Any]:
-		# Fetch uses credentials, page identity headers and the current trace ID.
-		# Reject an unsafe absolute target before starting a browser or evaluating JS;
-		# the response-stage guard cannot undo credentials already sent (Issue #3531).
+		# Validate before startup, endpoint lookup, identity construction, or fetch.
+		# An absolute unsafe target is a deterministic parameter error; returning a
+		# retryable NETWORK_ERROR would invite repeated attempts at the same target.
 		if _unsafe_initial_request_url(url):
-			return self._not_sent_response(reason="unsafe_initial_url")
+			from boss_agent_cli.api._base_client import PlatformResponseInvalid
+
+			raise PlatformResponseInvalid("请求目标不是 HTTPS 的 BOSS 域名，已阻止发送")
 		self._ensure_started()
 		self._raise_if_security_page()
 		endpoint = endpoint_for_request(method, url)
