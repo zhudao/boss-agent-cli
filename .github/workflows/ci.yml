@@ -29,6 +29,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # 空白检查要拿 PR base / push before 与 HEAD 的 merge-base 做 diff，
+          # 需要完整历史；浅克隆算不出 merge-base 会让门禁假红。
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install uv
@@ -63,6 +66,35 @@ jobs:
           uv run boss --help > /dev/null
           uv run boss --json schema --format native \
             | python3 -c "import sys, json; d = json.load(sys.stdin); assert d['ok'], d; print('schema commands:', len(d['data']['commands']))"
+
+      - name: Smoke P0 dry run
+        run: BOSS_SMOKE_DRY_RUN=1 uv run python scripts/smoke_p0.py
+
+      - name: Fixture eval
+        # 报告写到 runner 临时目录，避免污染工作树。
+        run: uv run python evals/run_eval.py --mode fixture --results-dir "$RUNNER_TEMP/boss-eval-results"
+
+      - name: Diff whitespace check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          base=""
+          case "$EVENT_NAME" in
+            pull_request)
+              base="$PR_BASE_SHA"
+              ;;
+            push)
+              base="$PUSH_BEFORE_SHA"
+              ;;
+          esac
+          if [ -z "$base" ]; then
+            base="origin/$DEFAULT_BRANCH"
+          fi
+          uv run python scripts/check_diff_whitespace.py --base "$base"
 
   test:
     name: Test (Python ${{ matrix.python-version }})

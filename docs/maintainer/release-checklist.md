@@ -109,9 +109,14 @@ uv run pre-commit run --all-files --show-diff-on-failure
 uv run boss --help
 uv run boss schema --format native
 BOSS_SMOKE_DRY_RUN=1 uv run python scripts/smoke_p0.py
-uv run python evals/run_eval.py --mode fixture
-git diff --check
+uv run python evals/run_eval.py --mode fixture --results-dir "${TMPDIR:-/tmp}/boss-eval-results"
+uv run python scripts/check_diff_whitespace.py --base origin/master
 ```
+
+The P0 smoke dry-run, fixture eval, and whitespace gate
+(`scripts/check_diff_whitespace.py`, which covers unstaged/staged edits and
+committed changes against the merge-base rather than only a clean worktree) are
+also enforced by the `ci.yml` lint job and the `release.yml` preflight job.
 
 ## 3. Sensitive data check
 
@@ -159,8 +164,11 @@ tag points at a commit reachable from the master tip). It does **not** require
 `master` is the expected commit (see the tag-target check in section 5).
 
 The tag-triggered `release.yml` fetches full history, reruns ruff, mypy,
-pre-commit, the CLI/schema smoke tests, and the full offline test suite before
-building the accepted distributions. It then verifies the artifacts with
+pre-commit, the CLI/schema smoke tests, the full offline test suite, the P0
+smoke dry-run, the fixture eval (report written to `$RUNNER_TEMP`), and
+the whitespace gate (`scripts/check_diff_whitespace.py` against the previous
+release tag, falling back to the parent commit) before building the accepted
+distributions. It then verifies the artifacts with
 `--artifacts dist --tag "$GITHUB_REF_NAME" --require-clean --require-master`
 and checks the release receipt. A tag that does not match `pyproject.toml`, a
 commit that is not an ancestor of `origin/master`, or an incomplete sdist fails

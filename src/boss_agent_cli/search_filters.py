@@ -8,6 +8,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -69,6 +70,25 @@ _EXPERIENCE_ORDER: dict[str, int] = {
 	"5-10年": 4,
 	"10年以上": 5,
 }
+
+# 平台/用户常见经验写法 → 规范标签（用于阈值排序；查询码解析也复用）。
+# 在校生在 boss.yaml 中另有平台码 108：resolve_search_code_params 会先直查
+# yaml 保留 108，阈值比较则按「应届」排序，避免未知值被直接放行。
+_EXPERIENCE_ALIASES: dict[str, str] = {
+	"应届生": "应届",
+	"应届毕业生": "应届",
+	"在校/应届": "应届",
+	"在校生": "应届",
+	"1年以下": "1年以内",
+	"不限": "经验不限",
+}
+
+
+def normalize_experience_label(value: str) -> str:
+	"""把经验要求别名归一到规范标签；未知值原样返回。"""
+	text = value.strip()
+	return _EXPERIENCE_ALIASES.get(text, text)
+
 
 _EDUCATION_ORDER: dict[str, int] = {
 	"初中及以下": 0,
@@ -341,7 +361,13 @@ def _split_multi_value(value: str) -> list[str]:
 	return [part.strip() for part in value.split(",") if part.strip()]
 
 
-def resolve_lookup_codes(value: str | None, lookup: dict[str, str], label: str) -> str | None:
+def resolve_lookup_codes(
+	value: str | None,
+	lookup: dict[str, str],
+	label: str,
+	*,
+	normalize: Callable[[str], str] | None = None,
+) -> str | None:
 	"""Resolve comma-separated display labels or raw numeric codes into API codes."""
 	ensure_text_encodable(label, value)
 	if not value:
@@ -354,6 +380,10 @@ def resolve_lookup_codes(value: str | None, lookup: dict[str, str], label: str) 
 			code = part
 		else:
 			found = lookup.get(part)
+			if found is None and normalize is not None:
+				normalized = normalize(part)
+				if normalized != part:
+					found = lookup.get(normalized)
 			if found is None:
 				raise ValueError(_unknown_lookup_message(part, lookup, label))
 			code = found
@@ -424,7 +454,7 @@ def resolve_search_code_params(
 	params: dict[str, str] = {}
 	if code := resolve_lookup_codes(salary, endpoints.SALARY_CODES, "薪资范围"):
 		params["salary"] = code
-	if code := resolve_lookup_codes(experience, endpoints.EXPERIENCE_CODES, "经验要求"):
+	if code := resolve_lookup_codes(experience, endpoints.EXPERIENCE_CODES, "经验要求", normalize=normalize_experience_label):
 		params["experience"] = code
 	if code := resolve_lookup_codes(education, endpoints.EDUCATION_CODES, "学历要求"):
 		params["degree"] = code
@@ -441,12 +471,28 @@ def resolve_search_code_params(
 
 # ── Salary parsing ──────────────────────────────────────────────────
 
-_SALARY_RE = re.compile(r"(\d+)(?:\s*[-~]\s*(\d+))?\s*K", re.IGNORECASE)
+# 双侧带 K（10k-20k）或仅后缀带 K（20-50K）都要先吃下整个区间，避免只匹配到
+# 左侧 10k 把区间误判成 (10, 10)。
+_SALARY_RE = re.compile(r"(\d+)(?:\s*K)?(?:\s*[-~]\s*(\d+))?\s*K", re.IGNORECASE)
 _SALARY_BELOW_RE = re.compile(r"(\d+)\s*K以下", re.IGNORECASE)
+_DAILY_SALARY_PREFIX_RE = re.compile(r"日薪\s*[￥¥]?\s*(\d+)(?:\s*[-~]\s*(\d+))?")
+_DAILY_SALARY_SUFFIX_RE = re.compile(r"[￥¥]?\s*(\d+)(?:\s*[-~]\s*(\d+))?\s*元?\s*/\s*天")
+_DAILY_WORKDAYS_PER_MONTH = 22
 
 
-def parse_salary_range(value: str) -> tuple[int, int] | None:
-	"""Parse salary string like '20-50K' into (low, high) in K. Returns None if unparseable."""
+def _daily_salary_to_monthly_k(low: int, high: int) -> tuple[float, float]:
+	"""日薪（元/天）按每月 22 个工作日折算为月薪（K）。"""
+	return (
+		low * _DAILY_WORKDAYS_PER_MONTH / 1000,
+		high * _DAILY_WORKDAYS_PER_MONTH / 1000,
+	)
+
+
+def parse_salary_range(value: str) -> tuple[float, float] | None:
+	"""Parse salary string like '20-50K' or '200-300元/天' into (low, high) in K.
+
+	日薪按每月 22 个工作日折算（日薪元 × 22 / 1000 = 月薪 K）。Returns None if unparseable.
+	"""
 	# 平台把 salaryDesc 返回成数字 / null / 对象时按「无法解析」处理：单个坏字段
 	# 不能让整次搜索落 INTERNAL_ERROR（Issue #1335）。
 	if not isinstance(value, str) or not value or value == "面议":
@@ -460,6 +506,16 @@ def parse_salary_range(value: str) -> tuple[int, int] | None:
 			low = int(m.group(1))
 			high = int(m.group(2)) if m.group(2) else low
 			return (low, high)
+		m = _DAILY_SALARY_PREFIX_RE.search(value)
+		if m:
+			low = int(m.group(1))
+			high = int(m.group(2)) if m.group(2) else low
+			return _daily_salary_to_monthly_k(low, high)
+		m = _DAILY_SALARY_SUFFIX_RE.search(value)
+		if m:
+			low = int(m.group(1))
+			high = int(m.group(2)) if m.group(2) else low
+			return _daily_salary_to_monthly_k(low, high)
 	except (ValueError, OverflowError):
 		# 平台返回超长数字串（>4300 位）时 int() 会抛 ValueError：与类型漂移
 		# 同口径按「无法解析」处理，不能让单条职位让整次搜索失败（Issue #1889）。
@@ -470,14 +526,24 @@ def parse_salary_range(value: str) -> tuple[int, int] | None:
 # ── Threshold comparisons ───────────────────────────────────────────
 
 
+def _experience_rank(value: str) -> int | None:
+	"""经验文本（支持逗号多选与别名）的最低已知档位；无已知值时返回 None。"""
+	ranks = [
+		rank
+		for part in _split_multi_value(value)
+		if (rank := _EXPERIENCE_ORDER.get(normalize_experience_label(part))) is not None
+	]
+	return min(ranks) if ranks else None
+
+
 def meets_experience_threshold(candidate: str, required: str | None) -> bool:
 	"""Check if candidate experience meets or exceeds required threshold."""
 	if not isinstance(required, str):
 		return True  # 期望字段漂移（数组 / 对象）按「无要求」处理，Issue #1432
 	if not isinstance(candidate, str):
 		return True  # unknown experience passes（平台字段漂移，Issue #1335）
-	c = _EXPERIENCE_ORDER.get(candidate)
-	r = _EXPERIENCE_ORDER.get(required)
+	c = _experience_rank(candidate)
+	r = _experience_rank(required)
 	if c is None:
 		return True  # unknown experience passes
 	if r is None:
@@ -668,13 +734,46 @@ def _requests_internship_only(criteria: SearchFilterCriteria) -> bool:
 # ── Welfare matching ────────────────────────────────────────────────
 
 
+#: ASCII 关键词的边界 lookaround：只把 ASCII 字母数字视作词字符，不用依赖
+#: locale 的 ``\b``（中文等非 ASCII 字符不算词字符，因此 ``AI工具`` 中的 ``AI``
+#: 仍能按边界命中）。
+_ASCII_ALNUM_LEFT = r"(?<![A-Za-z0-9])"
+_ASCII_ALNUM_RIGHT = r"(?![A-Za-z0-9])"
+
+
+@lru_cache(maxsize=256)
+def _ascii_welfare_pattern(keyword: str) -> re.Pattern[str]:
+	"""编译纯 ASCII 福利关键词的边界正则；lru_cache 线程安全，正则可共享复用。"""
+	return re.compile(_ASCII_ALNUM_LEFT + re.escape(keyword) + _ASCII_ALNUM_RIGHT)
+
+
 def resolve_welfare_keywords(label: str) -> list[str]:
 	"""Resolve a welfare label to matching keywords."""
 	return WELFARE_KEYWORDS.get(label, [label])
 
 
 def _check_welfare_in_text(keywords: list[str], text: str) -> bool:
-	return any(kw in text for kw in keywords)
+	"""判断任一福利关键词是否命中文本（区分大小写，与既有行为一致）。
+
+	规则：
+	- 非字符串、空字符串与纯空白关键词跳过，避免 ``"" in text`` 恒真或 TypeError；
+	- 含任意非 ASCII 字符的关键词（``双休``、``五险一金``、``AI工具``、``C++开发``）
+	  保持子串匹配；
+	- 所有字符 ord < 128 的纯 ASCII 关键词（字母 / 数字 / 符号，如 ``Go``、``AI``、
+	  ``SQL``、``C++``、``R&D``、``Work Life``）按 ASCII 边界匹配：前后不能紧邻
+	  ASCII 字母数字，避免 ``Go`` 命中 ``Google``、``SQL`` 命中 ``MySQL``、``C++``
+	  命中 ``C++Builder``；中文等非 ASCII 字符不阻挡边界，所以 ``Go 后端`` 与
+	  ``AI工具`` 仍能命中 ``Go`` / ``AI``。
+	"""
+	for keyword in keywords:
+		if not isinstance(keyword, str) or not keyword.strip():
+			continue
+		if keyword.isascii():
+			if _ascii_welfare_pattern(keyword).search(text):
+				return True
+		elif keyword in text:
+			return True
+	return False
 
 
 def match_all_welfare(

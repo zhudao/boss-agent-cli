@@ -682,7 +682,8 @@ def test_english_roadmap_exists_and_readme_en_links_to_it():
 	assert "## 📦 Releases and changes" in roadmap_en
 	assert "## ✅ Completed milestones" in roadmap_en
 	assert "## 🔮 Mid term (v4.x+)" in roadmap_en
-	assert "## Long-term vision" in roadmap_en
+	assert "## 💡 Long-term vision" in roadmap_en
+	assert "## 🤝 How to contribute" in roadmap_en
 	assert "[awesome-agents](https://github.com/kyrolabs/awesome-agents)" in roadmap_en
 
 
@@ -789,6 +790,8 @@ _CAPABILITY_COUNT_PATTERNS: tuple[tuple[str, str], ...] = (
 # 不该跟随当前值变化。
 _CAPABILITY_COUNT_EXEMPT_DOCS = frozenset({
 	"CHANGELOG.md",
+	# 3.x 及更早的 CHANGELOG 历史切片，与 CHANGELOG 同性质记录历史数字。
+	"docs/changelog-archive.md",
 	"docs/releases/4.0.0.md",
 	"docs/releases/4.1.0.md",
 	"docs/marketing/awesome-submissions.md",

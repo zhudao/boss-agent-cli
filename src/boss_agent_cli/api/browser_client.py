@@ -14,12 +14,14 @@ import json
 import sqlite3
 import stat
 import sys
+import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from types import TracebackType
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from patchright.sync_api import sync_playwright
 
 from boss_agent_cli.config import DEFAULT_REQUEST_DELAY
@@ -54,6 +56,63 @@ from boss_agent_cli.services.json_files import path_mode
 from boss_agent_cli.services.text_files import strip_control
 
 HOME_URL = "https://www.zhipin.com/"
+
+_TARGET_LEASE_LOCK = threading.Lock()
+_TARGET_LEASES: dict[tuple[int, str], object] = {}
+
+
+class _TargetLease:
+	"""进程内 target lease，覆盖 CDP 请求与 detach 的完整生命周期。"""
+
+	def __init__(self, key: tuple[int, str], owner: object) -> None:
+		self._key = key
+		self._owner = owner
+		self._released = False
+
+	@classmethod
+	def acquire(cls, cdp: Any, browser: Any) -> "_TargetLease":
+		try:
+			result = cdp.send("Target.getTargetInfo")
+		except Exception as exc:
+			raise RequestNotSentError(f"browser target identity unavailable before dispatch: {exc}") from exc
+		info = result.get("targetInfo") if isinstance(result, dict) else None
+		target_id = info.get("targetId") if isinstance(info, dict) else None
+		if not isinstance(target_id, str) or not target_id.strip():
+			raise RequestNotSentError("browser target identity unavailable before dispatch")
+		key = (id(browser), target_id)
+		owner = object()
+		with _TARGET_LEASE_LOCK:
+			if key in _TARGET_LEASES:
+				raise RequestNotSentError("browser target is already handling a protected request")
+			_TARGET_LEASES[key] = owner
+		return cls(key, owner)
+
+	def release(self) -> None:
+		if self._released:
+			return
+		with _TARGET_LEASE_LOCK:
+			if _TARGET_LEASES.get(self._key) is self._owner:
+				del _TARGET_LEASES[self._key]
+		self._released = True
+
+
+@contextmanager
+def _leased_cdp_session(cdp: Any, browser: Any) -> Iterator[_TargetLease]:
+	try:
+		lease = _TargetLease.acquire(cdp, browser)
+	except Exception:
+		try:
+			cdp.detach()
+		except Exception:
+			pass
+		raise
+	try:
+		yield lease
+	finally:
+		try:
+			cdp.detach()
+		finally:
+			lease.release()
 
 # is_secure_zhipin_url 来自 api.browser_urls 的精确 hostname + HTTPS 校验（单一实现，避免多处漂移）。
 
@@ -92,6 +151,238 @@ def _find_reusable_zhipin_page(context: Any) -> Any | None:
 		if is_secure_zhipin_url(getattr(page, "url", "")):
 			return page
 	return None
+
+
+# 重定向响应码（RFC 9110）：命中即在下一跳发出前校验原始 Location（Issue #3832）。
+_REDIRECT_STATUS_CODES = frozenset({300, 301, 302, 303, 307, 308})
+# 解析后 netloc 只允许 ASCII host/端口/IPv6 括号字符：任何 userinfo（含空 ``@``）、
+# 反斜杠与非 ASCII 字节在结构层直接拒绝，不依赖单一解析器的容错行为。
+_NETLOC_ALLOWED_CHARS = frozenset(
+	"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-[]:"
+)
+
+
+def _reject_raw_redirect_location(raw: str) -> bool:
+	"""原始 Location 的结构预检：返回 True 表示按不确定一律拒绝。
+
+	CPython urlsplit 与 Chromium WHATWG 对这些输入的归并不一致（剥除 ``\\t\\r\\n``、
+	合并多前导斜杠、IDN 映射等），守卫必须基于原始字节流得出一致结论，而不是
+	信任任何一侧解析器的宽容度。控制符、DEL/C1、前后空白、反斜杠与非 ASCII
+	都在此拒绝；原始 Location 不进入返回值、日志或错误详情。
+	"""
+	if not raw:
+		return True
+	for char in raw:
+		code = ord(char)
+		if code <= 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+			return True
+		if char == "\\" or not char.isascii():
+			return True
+	return False
+
+
+def _netloc_is_ascii_safe(netloc: str) -> bool:
+	"""netloc 只允许 ASCII host/端口/括号字符；userinfo ``@`` 与反斜杠一律拒绝。"""
+	return all(char in _NETLOC_ALLOWED_CHARS for char in netloc)
+
+
+def _chain_match_key(url: str) -> str:
+	"""链路跟踪用的归一 key：小写、剥主机尾点、丢默认端口。
+
+	同一目标在重定向链的不同跳里可能有不同字符串表示（尾点、大小写、显式
+	``:443``）；CDP 事件里的 request.url 与守卫解析出的 Location 目标必须按
+	同一口径比较，否则合法的安全跳会因表示差异被误判为无关请求。
+	"""
+	try:
+		parsed = urlsplit(url)
+		host = (parsed.hostname or "").lower().rstrip(".")
+		port = parsed.port
+	except ValueError:
+		return url.lower()
+	if not host:
+		return url.lower()
+	netloc = f"[{host}]" if ":" in host else host
+	if port is not None and port != 443:
+		netloc = f"{netloc}:{port}"
+	scheme = (parsed.scheme or "https").lower()
+	return f"{scheme}://{netloc}{parsed.path or '/'}"
+
+
+def _normalized_secure_target(candidate: str) -> str | None:
+	"""安全目标归一化：scheme/host 小写、剥尾点、丢默认端口，返回 None 表示拒绝。
+
+	返回归一化形式有两个作用：链路跟踪集合按同一 key 匹配后续跳（事件里的
+	请求 URL 是 Chromium 归一后的形式），以及让显式 ``:443`` 与缺省端口等价。
+	显式空端口（``host:``）虽被 WHATWG 归一为默认端口，仍按异常写法拒绝。
+	"""
+	parsed = urlsplit(candidate)
+	try:
+		port = parsed.port
+	except ValueError:
+		# 畸形端口（非数字 / 越界）：urlsplit 抛错，一律拒绝。
+		return None
+	# 显式空端口（``host:``）：urlsplit 解析为 None，与缺省端口同形；按异常
+	# 写法拒绝，避免把「写了冒号」的目标当成普通默认端口放行。
+	if urlsplit(candidate).netloc.endswith(":"):
+		return None
+	host = (parsed.hostname or "").lower()
+	if not host:
+		return None
+	host = host.rstrip(".")
+	if not host:
+		return None
+	if ":" in host and not (host.startswith("[") and host.endswith("]")):
+		# 裸 IPv6 不带括号不是合法 host 写法。
+		return None
+	if port is not None and port != 443:
+		return None
+	if parsed.username is not None or parsed.password is not None:
+		return None
+	netloc = f"[{host}]" if ":" in host else host
+	if port is not None and port != 443:
+		netloc = f"{netloc}:{port}"
+	normalized = f"https://{netloc}{parsed.path or '/'}"
+	if parsed.query:
+		normalized += f"?{parsed.query}"
+	if parsed.fragment:
+		normalized += f"#{parsed.fragment}"
+	return normalized
+
+
+def _resolve_redirect_target(request_url: str, raw_location: str) -> str | None:
+	"""按 WHATWG 语义解析原始 Location，仅在可证明安全时返回归一目标。
+
+	``urljoin('https://www.zhipin.com/a', '///evil.com')`` 在 Python 下解析为同域
+	路径，而 Chromium 会把多前导斜杠归一成外域地址——多斜杠必须先按 WHATWG 口径
+	合并再判定（Issue #3832 安全评审发现的高危绕过）。任何不确定都返回 None，
+	由调用方拒绝下一跳；本函数不抛异常，原始 Location 不离开调用栈。
+	"""
+	if _reject_raw_redirect_location(raw_location):
+		return None
+	raw = raw_location
+	first_segment = raw.split("/", 1)[0]
+	if ":" in first_segment and not any(char in first_segment for char in "?#"):
+		# 带 scheme 的绝对跳转：非 https 一律由 is_secure_zhipin_url 拒绝。
+		candidate = raw
+		# 显式空端口（``host:``）按异常写法拒绝，不参与默认端口归一。
+		try:
+			authority = candidate.split("://", 1)[1].split("/", 1)[0]
+		except IndexError:
+			return None
+		if "@" in authority or authority.endswith(":"):
+			return None
+	elif raw.startswith("/"):
+		slash_count = len(raw) - len(raw.lstrip("/"))
+		if slash_count >= 2:
+			# WHATWG 对特殊 scheme 把多个前导斜杠折叠为一个 authority 起始。
+			candidate = "https://" + raw[slash_count:]
+		else:
+			base = urlsplit(request_url)
+			if not base.scheme or not base.netloc:
+				return None
+			candidate = f"{base.scheme}://{base.netloc}{raw}"
+	else:
+		if not request_url:
+			return None
+		try:
+			candidate = urljoin(request_url, raw)
+		except (TypeError, ValueError):
+			return None
+	if not candidate:
+		return None
+	try:
+		netloc = urlsplit(candidate).netloc
+	except (TypeError, ValueError):
+		return None
+	if not netloc or not _netloc_is_ascii_safe(netloc):
+		return None
+	if not is_secure_zhipin_url(candidate):
+		return None
+	return _normalized_secure_target(candidate)
+
+
+def _validated_redirect_location(request_url: Any, response_headers: Any) -> str | None:
+	"""从 CDP 响应头解析原始 Location，仅在恰好一个且可证明安全时返回目标。
+
+	多个 / 缺失 / 空 Location 一律判不安全（不能取第一个）；返回值只用于把归一
+	后的安全目标加入链路跟踪集合，原始值不被保存。
+	"""
+	if not isinstance(response_headers, list):
+		return None
+	locations = [
+		header.get("value")
+		for header in response_headers
+		if isinstance(header, dict) and str(header.get("name", "")).lower() == "location"
+	]
+	if len(locations) != 1 or not isinstance(locations[0], str):
+		return None
+	return _resolve_redirect_target(request_url if isinstance(request_url, str) else "", locations[0])
+
+
+class _RedirectGuardState:
+	"""单次守卫 evaluate 的逐跳校验状态；事件回调线程与主线程经锁共享。
+
+	链路认领有三个独立信号：首跳 traceid 请求头（每请求唯一）、重定向链内不变
+	的 networkId（CDP 实测），以及上一跳已验证安全的归一目标 URL。任一命中即
+	认领；全部落空的页面请求按「无关请求」及时放行，纵深防御仍由页面脚本的
+	Response.url 终检兜底。unsafe_redirect / interception_failed 只在内存中
+	存活到本次 evaluate 结束，不进入持久化状态。
+	"""
+
+	def __init__(self, trace_id: str, initial_url: str) -> None:
+		self._lock = threading.Lock()
+		self._trace_id = trace_id
+		self._chain_targets: set[str] = {_chain_match_key(initial_url)}
+		self._chain_network_ids: set[str] = set()
+		self._pending: set[str] = set()
+		self._unsafe_redirect = False
+		self._interception_failed = False
+
+	def begin(self, request_id: str) -> None:
+		with self._lock:
+			self._pending.add(request_id)
+
+	def discard_pending(self, request_id: str) -> None:
+		with self._lock:
+			self._pending.discard(request_id)
+
+	def pending_snapshot(self) -> list[str]:
+		with self._lock:
+			return sorted(self._pending)
+
+	def claim(self, request_url: Any, network_id: Any, headers: Any) -> bool:
+		"""判断暂停请求是否属于本次受保护 fetch 链路，并登记链路信号。"""
+		with self._lock:
+			matched = isinstance(headers, dict) and any(
+				str(name).lower() == "traceid" and value == self._trace_id
+				for name, value in headers.items()
+			)
+			if not matched and isinstance(network_id, str) and network_id in self._chain_network_ids:
+				matched = True
+			if not matched and isinstance(request_url, str) and _chain_match_key(request_url) in self._chain_targets:
+				matched = True
+			if matched:
+				if isinstance(network_id, str):
+					self._chain_network_ids.add(network_id)
+				if isinstance(request_url, str):
+					self._chain_targets.add(_chain_match_key(request_url))
+			return matched
+
+	def extend_chain(self, target: str) -> None:
+		with self._lock:
+			self._chain_targets.add(_chain_match_key(target))
+
+	def mark_unsafe(self) -> None:
+		with self._lock:
+			self._unsafe_redirect = True
+
+	def mark_interception_failed(self) -> None:
+		with self._lock:
+			self._interception_failed = True
+
+	def flags(self) -> tuple[bool, bool]:
+		with self._lock:
+			return self._unsafe_redirect, self._interception_failed
 
 
 class BrowserNavigationError(RuntimeError):
@@ -409,6 +700,7 @@ class BrowserSession:
 		# 自动发现（DevToolsActivePort / /json/version）成功时记录实际端点，供裸 CDP 使用。
 		self._connected_cdp_http_url: str | None = None
 		self._is_cdp = False
+		self._headless_owned = False
 		self._own_context = False  # 是否由我们创建的 context（需要在 close 时清理）
 		self._own_page = True  # 是否由我们新建的 page（复用用户已开页签时为 False，close 不关它）
 		# 新建 CDP 页签的 goto 是否真正到达 domcontentloaded。复用页签/headless 路径
@@ -774,6 +1066,7 @@ class BrowserSession:
 		"""
 		if not (is_valid_cdp_http_url(url) or is_valid_cdp_ws_url(url)):
 			return False
+		self._headless_owned = False
 		# 每次连接尝试都重置就绪标志：复用页签分支不碰 _page_ready，若上一次尝试
 		# 在新建页签 goto 超时留下 False，会污染本次复用的健康页签（review Finding）。
 		self._page_ready = True
@@ -962,6 +1255,7 @@ class BrowserSession:
 			self._log(f"[boss] headless 首页未进入 networkidle（{e}），继续直接发起请求")
 		self._started = True
 		self._is_cdp = False
+		self._headless_owned = True
 		self._log(
 			"[boss] CDP 不可用（提示：需以 --remote-debugging-port=9222 启动 Chrome），降级到 headless patchright"
 		)
@@ -1114,6 +1408,12 @@ class BrowserSession:
 			# 会话建立发生在任何 Runtime.evaluate 写出之前：平台侧确定没有副作用，
 			# 不能把写请求报成「可能已生效」（Issue #2379、#2380）。
 			raise RequestNotSentError(f"browser CDP session unavailable before dispatch: {exc}") from exc
+		if self._is_cdp and not self._headless_owned and self._connected_cdp_http_url is not None:
+			try:
+				cdp.detach()
+			except Exception:
+				pass
+			raise RequestNotSentError("shared CDP browser pages cannot run protected fetch")
 		try:
 			try:
 				expression = _build_eval_expression(_FETCH_SCRIPT, payload)
@@ -1121,6 +1421,21 @@ class BrowserSession:
 				# 请求载荷在 Python 侧序列化失败（如超出 int 转换上限的超大整数、
 				# 非 JSON 类型漂移）：同样确定未发出（Issue #2380）。
 				raise RequestNotSentError(f"browser request payload could not be serialized: {exc}") from exc
+			if self._headless_owned:
+				# 独占 target：逐跳校验身份在 attach / 租约获取之前校验（确定未发出），
+				# 校验通过后在 lease 生命周期内启用逐跳 Location 校验（Issue #3832）。
+				try:
+					redirect_identity = self._redirect_guard_identity(payload)
+				except RequestNotSentError:
+					# 身份校验失败发生在租约接管会话之前：确定未发出，但仍需
+					# 释放已创建的 CDP 会话，避免泄漏（Issue #3832）。
+					try:
+						cdp.detach()
+					except Exception:
+						pass
+					raise
+				with _leased_cdp_session(cdp, self._browser):
+					return self._evaluate_fetch_with_redirect_guard(cdp, expression, redirect_identity)
 			response = cdp.send(
 				"Runtime.evaluate",
 				{
@@ -1145,10 +1460,192 @@ class BrowserSession:
 				return {"__cli_request_interrupted__": True}
 			raise
 		finally:
+			if not self._headless_owned:
+				try:
+					cdp.detach()
+				except Exception:
+					pass
+
+	@staticmethod
+	def _redirect_guard_identity(payload: dict[str, Any]) -> tuple[str, str]:
+		"""校验逐跳守卫所需的 traceid 与绝对 BOSS 首跳地址。
+
+		校验全部发生在任何 CDP 写出之前，失败即「确定未发出」。返回的 traceid
+		用于认领链路首跳，首跳地址用于收窄 Response-stage 拦截面。
+		"""
+		trace_id = payload.get("traceId")
+		request_url = payload.get("url")
+		if not isinstance(trace_id, str) or not trace_id:
+			raise RequestNotSentError("browser fetch redirect identity is invalid")
+		if not isinstance(request_url, str):
+			raise RequestNotSentError("browser fetch redirect identity is invalid")
+		# 原始 Location 的逐跳校验只针对本 CLI 发起的业务 fetch：首跳必须是
+		# 绝对 HTTP(S) 的 BOSS 地址，相对地址由页面按当前域解析。
+		if _unsafe_initial_request_url(request_url):
+			raise RequestNotSentError("browser fetch redirect URL is invalid")
+		return trace_id, request_url
+
+	def _evaluate_fetch_with_redirect_guard(
+		self,
+		cdp: Any,
+		expression: str,
+		redirect_identity: tuple[str, str],
+	) -> dict[str, Any]:
+		"""在本进程独占 headless target 的 lease 生命周期内启用逐跳 Location 校验。
+
+		调用方必须已持有该 target 的 ``_TargetLease``（``_evaluate_fetch`` 的
+		``_headless_owned`` 分支）：Fetch.enable 是 target 级拦截，只有本进程
+		启动、调试端点不外露且被租约独占的 headless target 才允许启用，无法证明
+		独占的调用方必须走 fail closed 分支。拦截启用失败不退化为无拦截放行，按
+		「结果未知」收口；任何路径都在 finally 里关闭拦截并释放残留 paused 请求。
+		"""
+		trace_id, request_url = redirect_identity
+		# Response-stage 拦截面收窄到平台域；页面里其它域的请求不进 handler。
+		patterns = ["https://zhipin.com/*", "https://*.zhipin.com/*"]
+		guard = _RedirectGuardState(trace_id, request_url)
+		listener_registered = False
+		guard_enabled = False
+		response: dict[str, Any] | None = None
+
+		def fail_request(request_id: str) -> None:
 			try:
-				cdp.detach()
+				cdp.send(
+					"Fetch.failRequest",
+					{"requestId": request_id, "errorReason": "BlockedByClient"},
+				)
 			except Exception:
-				pass
+				guard.mark_interception_failed()
+
+		def continue_request(request_id: str) -> None:
+			cdp.send("Fetch.continueRequest", {"requestId": request_id})
+
+		def handle_paused(event: Any) -> None:
+			# 事件回调线程与 evaluate 主线程并发；状态经 guard 内部锁共享。
+			# 原始 Location 只在本帧校验，不写日志、不进返回值与持久化状态。
+			try:
+				if not isinstance(event, dict):
+					guard.mark_interception_failed()
+					return
+				request_id = event.get("requestId")
+				if not isinstance(request_id, str):
+					guard.mark_interception_failed()
+					return
+				guard.begin(request_id)
+				request = event.get("request")
+				request_url_in_event = request.get("url") if isinstance(request, dict) else None
+				headers = request.get("headers") if isinstance(request, dict) else None
+				if not isinstance(headers, dict):
+					guard.mark_interception_failed()
+					fail_request(request_id)
+					guard.discard_pending(request_id)
+					return
+				if not guard.claim(request_url_in_event, event.get("networkId"), headers):
+					# 无关页面请求及时放行，保持处理有界；不记录其内容。
+					try:
+						continue_request(request_id)
+					except Exception:
+						guard.mark_interception_failed()
+					guard.discard_pending(request_id)
+					return
+				status = event.get("responseStatusCode")
+				if status in _REDIRECT_STATUS_CODES:
+					target = _validated_redirect_location(
+						request_url_in_event if isinstance(request_url_in_event, str) else "",
+						event.get("responseHeaders"),
+					)
+					if target is None:
+						guard.mark_unsafe()
+						fail_request(request_id)
+						guard.discard_pending(request_id)
+						return
+					guard.extend_chain(target)
+					try:
+						continue_request(request_id)
+					except Exception:
+						guard.mark_interception_failed()
+						fail_request(request_id)
+					guard.discard_pending(request_id)
+					return
+				# 链路内非重定向响应：放行并让页面脚本按 Response.url 终检。
+				if isinstance(request_url_in_event, str):
+					guard.extend_chain(request_url_in_event)
+				try:
+					continue_request(request_id)
+				except Exception:
+					guard.mark_interception_failed()
+				guard.discard_pending(request_id)
+			except Exception:
+				guard.mark_interception_failed()
+
+		try:
+			try:
+				cdp.on("Fetch.requestPaused", handle_paused)
+				listener_registered = True
+			except Exception as exc:
+				if is_request_stop(exc):
+					raise
+				guard.mark_interception_failed()
+			if not guard.flags()[1]:
+				try:
+					cdp.send(
+						"Fetch.enable",
+						{
+							"patterns": [
+								{"urlPattern": pattern, "requestStage": "Response"} for pattern in patterns
+							]
+						},
+					)
+					guard_enabled = True
+				except Exception:
+					guard.mark_interception_failed()
+			if not guard.flags()[1]:
+				response = cdp.send(
+					"Runtime.evaluate",
+					{
+						"expression": expression,
+						"returnByValue": True,
+						"awaitPromise": True,
+						"timeout": _EVALUATE_TIMEOUT_MS,
+					},
+				)
+		finally:
+			# 所有路径（超时、取消、异常）都释放残留 paused 请求并关闭拦截，
+			# 避免 awaitPromise 悬挂；清理失败按拦截不可信收口。
+			# 残留 paused 请求只可能是 evaluate 返回前已认领但尚未放行的帧；
+			# 一律按未确认处理（failRequest），页面脚本对失败 fetch 会走
+			# 既有中断收口，不放行任何未经校验的下一跳。
+			for request_id in guard.pending_snapshot():
+				fail_request(request_id)
+			if guard_enabled:
+				try:
+					cdp.send("Fetch.disable")
+				except Exception:
+					guard.mark_interception_failed()
+			if listener_registered:
+				try:
+					cdp.remove_listener("Fetch.requestPaused", handle_paused)
+				except Exception:
+					guard.mark_interception_failed()
+		if guard.flags()[1]:
+			# 拦截建立或清理不可信：不能证明下一跳未被放行，按结果未知收口。
+			return {"__cli_request_interrupted__": True}
+		if response is None:
+			return {"__cli_request_interrupted__": True}
+		if guard.flags()[0]:
+			# 不安全重定向已被 failRequest 阻断：只回布尔标记，原始 Location
+			# 不进错误详情；写请求由 _send_fetch 按 ACTION_UNCONFIRMED 收口。
+			return {
+				"code": -1,
+				"message": "browser redirect target rejected",
+				"zpData": {},
+				"__cli_unsafe_final_url__": True,
+			}
+		if response.get("exceptionDetails"):
+			return {"__cli_request_interrupted__": True}
+		value = (response.get("result") or {}).get("value")
+		if not isinstance(value, dict):
+			return {"__cli_request_interrupted__": True}
+		return value
 
 	@staticmethod
 	def _interrupted_request_response(endpoint: EndpointSpec | None) -> dict[str, Any]:
@@ -1372,6 +1869,8 @@ class BrowserSession:
 		"""
 		self._started = False
 		self._is_cdp = False
+		self._headless_owned = False
+		self._connected_cdp_http_url = None
 
 	def __enter__(self) -> "BrowserSession":
 		return self
