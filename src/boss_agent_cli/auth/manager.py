@@ -30,6 +30,7 @@ from boss_agent_cli.auth.curl_import import parse_curl_auth
 from boss_agent_cli.auth.identity import account_fingerprint
 from boss_agent_cli.auth.token_store import RefreshLockBusy, TokenStore
 from boss_agent_cli.output import Logger
+from boss_agent_cli.services.browser_runtime import BrowserStartupError
 
 
 class AuthRequired(Exception):
@@ -303,6 +304,10 @@ class AuthManager:
 			except (PlatformRiskError, IncompleteCDPSessionError):
 				# 风控或已确认凭据不完整：保留旧登录态，不再切换浏览器扫码（#3470）。
 				raise
+			except (ProxyConfigurationError, BrowserStartupError):
+				# 本地代理或浏览器启动配置错误是确定性失败，不能换通道后
+				# 再次访问平台（Issue #3916）。
+				raise
 			except Exception as e:
 				self._logger.info(f"CDP 登录失败（{e}），降级到 patchright")
 			else:
@@ -454,9 +459,9 @@ class AuthManager:
 			self._record_cdp_risk_lock(error=error, token=token)
 			raise
 		except OutboundRequestBlocked:
-			# 出站 guard 在发送前中止：这不是登录态失效的证据，也不应触发换通道；
-			# 明确返回 False，让调用方按原有流程处理。
-			return False
+			# 出站 guard 在发送前中止：这不是登录态失效的证据，也不应触发换通道。
+			# 保留异常，让 login/import_curl 的统一错误边界阻止换通道。
+			raise
 		except (httpx.HTTPError, ValueError, KeyError):
 			return False
 
@@ -527,7 +532,9 @@ class AuthManager:
 				except PlatformRiskError as error:
 					self._record_cdp_risk_lock(cdp_url, error=error, token=current)
 					raise
-				except (BrowserSourceUnavailable, TokenRefreshFailed, ProxyConfigurationError):
+				except (BrowserSourceUnavailable, TokenRefreshFailed, ProxyConfigurationError, BrowserStartupError):
+					# 本地浏览器启动失败（非内核缺失）保持类型，由命令层报 BROWSER_START_FAILED；
+					# 不能改写成 TokenRefreshFailed 诱导重新登录。
 					raise
 				except RefreshLockBusy:
 					raise

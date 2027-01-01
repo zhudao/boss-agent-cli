@@ -4,18 +4,55 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- 福利筛选英文关键词改为 ASCII 词边界匹配：`Go` 不再误命中 `Google`、`AI` 不再误命中 `EMAIL`/`Maintained`、`SQL` 不再误命中 `MySQL`、`C++` 不再误命中 `C++Builder`；中文及含非 ASCII 字符的关键词保持子串匹配，匹配仍区分大小写，空/纯空白关键词不再匹配任意文本，非字符串关键词跳过不崩溃。
-- 空白门禁不再对干净工作树假绿：新增 `scripts/check_diff_whitespace.py`，同时检查未暂存、已暂存与相对 base（PR `base.sha` / push `before` / 发布上一 tag，经 `merge-base`）的已提交尾随空白与冲突标记；`ci.yml` lint、`release.yml` preflight 与 `quality_baseline.py` 的 `diff-check` 步骤统一调用它，缺 base 或首推全零 `before` 回退 `HEAD^` 并给出提示。
-- 修复薪资区间解析：`10k-20k`、`10K-20K`、`8k-15k` 等双侧带 K 写法此前只匹配左侧返回 `(10, 10)`，现按完整区间解析并保留原有 `20-50K` / `3K以下` 等行为；日薪格式（`200-300元/天`、`￥150-200/天`、`150元/天`、`日薪150-200` 等）按每月 22 个工作日折算为 K。
-
 ### Changed
 
-- 搜索经验要求新增共享别名归一化：`应届生`、`应届毕业生`、`在校/应届` 按 `应届` 处理，`1年以下` 同 `1年以内`，`不限` 同 `经验不限`，并支持逗号多值逐项解析；`在校生` 保留平台码 `108`，本地阈值按应届档位比较，未知值仍返回参数错误。
-- 浏览器扫码登录在最终未取得可用 `stoken` 时拒绝落盘凭证，避免空 `stoken` 覆盖已有有效登录态。
-- 招聘者 `boss hr reply` 的页面脚本在写入草稿、设置输入框与调用 `handleKeyup` 前先校验 `conversation$.friendId` 是否仍是目标候选人：入口已错位时直接返回 `switched away` 错误，不改动编辑器状态；等待 `editor.disabled` 清除的轮询每一拍也复查会话错位与重新加载，发现被切走立即放弃，不再等到超时或调用 `sendText`，避免把回复写进错误的候选人会话。
+- 将招聘者 API 模块的端点来源注释改为中性本地规格描述，避免把维护性注释写成未经当前仓库验证的外部来源断言。
 
+### Added
+
+- 本地每日打招呼上限：`config.json` / `boss config set` 新增 `daily_greet_limit`（默认 `0` 不限制，拒绝负数、布尔值与非整数）；按本地时区当天零点统计 `greet_records` 中已成功招呼数（与 `boss stats` 的 `today.greeted` 共用同一本地日与计数实现）。达到上限时 `boss greet`、`boss batch-greet` 与向导 `greet` goal（`candidate_greet`）在发出平台请求前返回/保存可恢复错误码 `LOCAL_GREET_LIMIT`（`error.details` 含 `limit` / `used` / `outcome_unknown: false` / `request_sent: false`）；`batch-greet` 剩余额度不足时只发送额度内候选，超出候选记入 `skipped` 并注明本地每日上限，`--dry-run` 不受限且不计数。同步更新 `boss schema`、MCP 工具描述、wizard 渲染文案与中英文命令/排错文档。
+- `boss stats` 新增 `today` 计数（`greeted` / `applied` / `shortlist` / `watch_hits`），按本地时区当日 00:00 至今统计，与累计 `funnel`、滚动 `window` 在同一 SQLite 读取快照内查询；TTY 与 HTML 报表同步展示今日计数，缓存尚未建立时返回全 0。
+- `boss detail` 输出补齐 `company_info`（行业 / 规模 / 融资阶段）：httpx 快速通道从 `brandComInfo` 归一，浏览器 `job_card` 兜底通道与 `JobDetail.from_api` 输出同形三键；字段缺失、类型漂移或纯空白归一为空串。TTY 详情面板仅在字段非空时展示，`boss schema` 与中英文命令参考同步说明。
+- `boss detail` 新增 `--share-text`：成功结果的 `data` 追加 `share_text` 完整中文纯文本职位分享卡（职位、公司、薪资、地点、条件、技能、招聘人、工作地址、完整描述与职位链接），仅输出有效字段并清洗控制字符，不包含 `security_id` / `lid`，默认关闭；TTY 以独立的 `share text` 面板展示。MCP `boss_detail` 同步新增布尔参数 `share_text`，`boss schema` 与中英文命令参考同步说明。
+- `boss search` 新增 `--exclude-company` 本地按公司名排除搜索结果：支持英文逗号、中文逗号或顿号分隔多个公司名，大小写不敏感子串匹配结果 `company` 字段（不发送给平台）；带该选项时跳过旧缓存读取以免绕过过滤，排序、索引快照与 `pagination.total` 仅含过滤后结果，下一页提示保留原选项值；MCP `boss_search` 与 schema 同步支持 `exclude_company`。
+- `boss ai cover-letter` 新增 `--review-rounds`（0-3，默认 0）：0 保持单次生成与原有输出；1-3 在草稿后执行有界评审-修订循环（严格校验评审 JSON，支持提前停止与硬上限），输出追加 `review_rounds_used`、`review_rating`、`review_history`，并同步 MCP 参数映射与 `boss schema`。
+
+### Fixed
+
+- 浏览器扫码登录在最终未取得可用 `stoken` 时拒绝落盘凭证，避免空 `stoken` 覆盖已有有效登录态。
+- 可恢复 crawl 新增 `saturation_pages`（默认 `3`）饱和保护：连续列表页没有成功落库的新职位时保存断点并以 `stopped` 结束，不伪造平台 `hasMore=false` 或 `completed`；成功 `crawl resume` 会重置连续无新增计数和停止原因。
+- 福利筛选英文关键词改为 ASCII 词边界匹配：`Go` 不再误命中 `Google`、`AI` 不再误命中 `EMAIL`/`Maintained`、`SQL` 不再误命中 `MySQL`、`C++` 不再误命中 `C++Builder`；中文及含非 ASCII 字符的关键词保持子串匹配，匹配仍区分大小写，空/纯空白关键词不再匹配任意文本，非字符串关键词跳过不崩溃。
+- `boss agent stats` 的 `today_executed` 改按本地日历日归日：事件时间戳解析为带时区时间后换算到本地日期再与今日比较，修复 UTC+8 等非 UTC 时区要到 08:00 才翻日的问题；兼容历史无时区时间戳，畸形或非字符串值按不计入处理且不再导致崩溃。
+- `--active` 活跃度筛选支持数值型文案兜底：`active_desc_rank` 在保留固定文案精确匹配优先级的前提下，识别「N分钟前/小时前」「N天前/日内」「N周前/内」「N个月前/内」「N年前」及「昨天/昨日/前天活跃」「上个月/上月活跃」「现在/当前活跃」等相对时间文案并折算到现有活跃度等级；无法识别的文案仍按 unknown 排除。
+- 官方风险页与安全验证页判定现在统一归一化平台主机名的尾点与大小写，避免 `zhipin.com.` 形式漏判或丢失 403 页的 `code=31/32` 精确原因；非平台主机与子串陷阱仍被拒绝。
+- 原子写入本地 JSON/文本及简历 HTML/PDF 导出时，新建父目录链收紧到 `0700`（已存在目录不改），并安全折叠 `..`、拒绝跨越符号链接的路径，避免宽松 umask 暴露导出内容或留下悬空父层。
+- 本地浏览器非内核启动失败（缺少共享库、无执行权限、启动器立即退出等）归类为不可重试的 `BROWSER_START_FAILED`：`search` / `detail` / `me` / `resume` / `wizard` / 登录链路不再落入 `NETWORK_ERROR` 被 Agent 无限重试；信封携带 `origin=local_startup`、`request_attempted=false`、`request_sent=false`、`response_received=false`，并引导先运行 `boss doctor` 检查系统依赖、修复后手动重新执行。
+- 空白门禁不再对干净工作树假绿：新增 `scripts/check_diff_whitespace.py`，同时检查未暂存、已暂存与相对 base（PR `base.sha` / push `before` / 发布上一 tag，经 `merge-base`）的已提交尾随空白与冲突标记；`ci.yml` lint、`release.yml` preflight 与 `quality_baseline.py` 的 `diff-check` 步骤统一调用它，缺 base 或首推全零 `before` 回退 `HEAD^` 并给出提示。
+- 修复薪资区间解析：`10k-20k`、`10K-20K`、`8k-15k` 等双侧带 K 写法此前只匹配左侧返回 `(10, 10)`，现按完整区间解析并保留原有 `20-50K` / `3K以下` 等行为；日薪格式（`200-300元/天`、`￥150-200/天`、`150元/天`、`日薪150-200` 等）按每月 22 个工作日折算为 K。
+- 求职者侧打招呼响应更保守：`response_message()` 只从顶层字符串与白名单嵌套 toast / `chatRemindDialog` 叶子提取文案，不序列化结构化载荷；`greet`、`batch-greet` 与向导在 `code=0` 响应命中嵌套额度上限文案时返回 `GREET_LIMIT` 并释放预约，命中 `chatRemindDialog` 或「开聊提醒」且无发送成功证据时返回 `ACTION_UNCONFIRMED`（`outcome_unknown=true`、`replay_safe=false`）并保留预约，避免把未确认的招呼误报为已发送或自动重发。
+- 招聘者回复现在区分调用 `sendText()` 前已确定未发送与调用后的未知结果：新增 `MESSAGE_NOT_SENT`，携带 `send_attempted=false`、`request_sent=false`、`outcome_unknown=false`、`replay_safe=true`，页面状态修复后可安全重试；调用 `sendText()` 后仍按 `ACTION_UNCONFIRMED` 处理；输入框脱离 DOM 或 `handleKeyup` 前置回调失败时不再进入 `sendText()`。
+- `clean --privacy` 现在会清理本地 AI API key 文件 `ai/api_key.enc`，避免敏感凭据残留。
+- `scripts/verify_release.py` 现在会扫描发布包中的普通文本成员，拒绝高置信凭据特征或超大成员，且错误信息不回显敏感内容。
+- macOS 浏览器 Cookie 导入在首个 profile 的库读取失败时会继续尝试同一浏览器的后续已登录 profile；明确的解密失败会立即停止，避免重复触发钥匙串授权。
+- 收紧多处边界状态：登录出站 guard 阻断不再降级到 CDP/扫码，缺失 session 文件的 stoken 新鲜度改报 warn，职位文本列表和 HTTP 详情 ID 归一化，弃用招聘者端点保留未知写结果证据，原子写临时文件清理失败不覆盖成功结果，crawl 饱和停止优先保留用户 stop 标记。
+- MCP `call_tool` 对非对象 `arguments` 统一返回 `INVALID_PARAM` 七键错误信封，避免 `TypeError` / `ValueError` 泄漏为内部错误。
+- Linux 读取 `/etc/machine-id` 时仅将文件缺失视为可回退状态；权限或其他本地 I/O 错误不再静默切换 hostname fingerprint，避免 TokenStore 用不同机器标识派生出无法解密的登录态。
+- SQLite shortlist 标签列发生数字类型漂移时按损坏值丢弃，避免 `json.loads()` 的 `TypeError` 泄漏为 shortlist 读取内部错误。
+
+### Added
+
+- `batch-greet` 新增 `--message` 自定义招呼语、`--exclude-keyword` 本地职位标题排除词（逗号分隔多个，大小写不敏感子串匹配）与 `--skip-direct-post` 跳过 ATS 直投岗位（仅原始字段 `atsDirectPost` 为布尔 `true` 时跳过）；`--dry-run` 输出与结果信封新增 `skipped` / `skipped_count` 及明确 `reason`，被跳过的岗位不写入招呼记录。
+
+- `boss ai analyze-jd` 支持 `--job-id` 从本地职位详情缓存读取 JD（与 `JD_TEXT` 二选一，未缓存返回 `CACHE_MISS` 并给出 `detail` 恢复命令）；同步 MCP 工具参数与文档，JD 分析提示词要求信息不足时明确标注不确定、不得编造经历或数据。
+- 修正 `ai config`、`ai local smoke` 等处指向 `ai analyze-jd <security_id>` 的错误后继指引，改为真实的 `--resume` / `--job-id` 用法。
+### Changed
+
+- Agent Quickstart 中英文新增 5.5 节「报告结论时标注证据等级」约定：报告须说明结论依据（源码检查、离线测试 / fixture、信封断言、TTY 观察、真实账号只读验证、经确认的写操作），不得把低一级证据表述为高一级结论；招聘者 API 模块文档字符串改为中性描述。
+- 搜索经验要求新增共享别名归一化：`应届生`、`应届毕业生`、`在校/应届` 按 `应届` 处理，`1年以下` 同 `1年以内`，`不限` 同 `经验不限`，并支持逗号多值逐项解析；`在校生` 保留平台码 `108`，本地阈值按应届档位比较，未知值仍返回参数错误。
+- 招聘者 `boss hr reply` 的页面脚本在写入草稿、设置输入框与调用 `handleKeyup` 前先校验 `conversation$.friendId` 是否仍是目标候选人：入口已错位时直接返回 `switched away` 错误，不改动编辑器状态；等待 `editor.disabled` 清除的轮询每一拍也复查会话错位与重新加载，发现被切走立即放弃，不再等到超时或调用 `sendText`，避免把回复写进错误的候选人会话。
+- 离线 eval harness 的标识符校验拒绝首尾空白标识符，并在搜索结果中所选 `security_id` 对应行的 `job_id` 畸形时返回明确错误，不再静默跳过该行；补齐详情流程顺序与边界回归测试。
+
+- 补齐 AI provider 同步守卫：`tests/test_ai_config.py` 校验 `boss schema` 与 `ai_cmd.py --provider` 的 provider 枚举和 `PROVIDER_BASE_URLS` 逐名一致，CONTRIBUTING 中英文的连锁更新清单补入 `schema/data.py`；代理语义测试固定到纯环境变量解析，避免 macOS 系统代理回退污染断言。
 
 ## [4.2.29] - 2026-12-30
 

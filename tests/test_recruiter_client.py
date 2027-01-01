@@ -537,6 +537,51 @@ def test_exchange_request_by_friend_page_error_propagated():
 	client.close()
 
 
+def test_send_message_by_friend_switch_timeout_is_replay_safe():
+	"""会话切换失败时，发送脚本标记未发送并映射为可重放错误。"""
+	auth = _make_auth()
+	client = BossRecruiterClient(auth)
+	friend_detail_resp = {
+		"code": 0,
+		"zpData": {
+			"friendList": [{"uid": 1, "encryptUid": "u", "encryptJobId": "j", "securityId": "s", "friendSource": 0}]
+		},
+	}
+	evaluated_script = ""
+
+	def evaluate(script, args, *, listen_ms):
+		nonlocal evaluated_script
+		evaluated_script = script
+		return {
+			"value": {
+				"ok": False,
+				"send_attempted": False,
+				"error": "editor did not switch to target friend in 5000ms",
+				"log": ["geekClick called"],
+			},
+			"events": [],
+		}
+
+	with (
+		patch.object(client, "_request", return_value=friend_detail_resp),
+		patch.object(client, "_get_browser") as mock_get_browser,
+	):
+		mock_get_browser.return_value.evaluate_js_with_chat_events.side_effect = evaluate
+		client.chat_history = MagicMock(return_value={"code": 0, "zpData": {"messages": []}})
+
+		result = client.send_message_by_friend(1, "x")
+		assert "if (!switched.ok) return {...switched, send_attempted: false};" in evaluated_script
+		assert result["code"] == -1
+		assert result["__cli_error_code__"] == "MESSAGE_NOT_SENT"
+		details = result["__cli_error_details__"]
+		assert details["send_attempted"] is False
+		assert details["request_sent"] is False
+		assert details["outcome_unknown"] is False
+		assert details["replay_safe"] is True
+		client.chat_history.assert_called_once_with(1, count=20, retry=False)
+	client.close()
+
+
 def test_send_message_by_friend_page_error_propagated():
 	"""页面侧 ok=false 时，错误信息进入 CLI 信封。"""
 	auth = _make_auth()
@@ -562,6 +607,34 @@ def test_send_message_by_friend_page_error_propagated():
 		assert result["code"] == -1
 		assert "geek-list Vue" in result["message"]
 		assert result["zpData"]["action"] == "reply"
+	client.close()
+
+
+def test_send_message_by_friend_sendtext_failure_remains_unknown():
+	"""sendText 已调用但失败时不能降级为可重试的 MESSAGE_NOT_SENT。"""
+	auth = _make_auth()
+	client = BossRecruiterClient(auth)
+	friend_detail_resp = {
+		"code": 0,
+		"zpData": {
+			"friendList": [{"uid": 1, "encryptUid": "u", "encryptJobId": "j", "securityId": "s", "friendSource": 0}]
+		},
+	}
+	with (
+		patch.object(client, "_request", return_value=friend_detail_resp),
+		patch.object(client, "_get_browser") as mock_get_browser,
+	):
+		mock_browser = MagicMock()
+		mock_browser.evaluate_js_with_chat_events.return_value = {
+			"value": {"ok": False, "send_attempted": True, "error": "sendText threw", "log": []},
+			"events": [],
+		}
+		mock_get_browser.return_value = mock_browser
+
+		result = client.send_message_by_friend(1, "x")
+		assert result["code"] == -1
+		assert result["__cli_error_code__"] == "ACTION_UNCONFIRMED"
+		assert result["zpData"]["send_attempted"] is True
 	client.close()
 
 

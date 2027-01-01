@@ -29,6 +29,8 @@ from boss_agent_cli.ai.prompts import (
 	CHAT_COACH_PROMPT,
 	CHAT_REPLY_PROMPT,
 	COVER_LETTER_PROMPT,
+	COVER_LETTER_REVIEW_PROMPT,
+	COVER_LETTER_REVISE_PROMPT,
 	INTERVIEW_PREP_PROMPT,
 	JD_ANALYSIS_PROMPT,
 	RESUME_OPTIMIZE_FOR_JD_PROMPT,
@@ -533,6 +535,55 @@ def _fill_and_validate_ai_result(ctx: click.Context, result: dict[str, Any], def
 	return True
 
 
+def _call_cover_letter_review(ctx: click.Context, svc: AIService, prompt: str) -> dict[str, Any] | None:
+	"""调用 AI 评审求职信并严格校验评审字段，畸形时输出 AI_PARSE_ERROR 信封。"""
+	review = _call_ai(ctx, svc, prompt)
+	if review is None:
+		return None
+	if not _validate_cover_letter_review(ctx, review):
+		return None
+	return review
+
+
+def _validate_cover_letter_review(ctx: click.Context, review: dict[str, Any]) -> bool:
+	"""严格校验评审 JSON：rating 为 1-5 真整数、needs_improvement 为真布尔、feedback 字符串、focus_areas 字符串列表。"""
+	expected: dict[str, type] = {
+		"rating": int,
+		"needs_improvement": bool,
+		"feedback": str,
+		"focus_areas": list,
+	}
+	message: str | None = None
+	for key, want in expected.items():
+		if key not in review:
+			message = f"AI 评审结果缺少字段 {key}"
+			break
+		value = review[key]
+		if not _ai_value_matches_type(value, want):
+			message = f"AI 返回结果字段 {key} 必须是 {want.__name__}（收到 {type(value).__name__}）"
+			break
+	if message is None:
+		rating = review["rating"]
+		if not 1 <= rating <= 5:
+			message = f"AI 返回结果字段 rating 必须在 1 到 5 之间（收到 {rating}）"
+	if message is None:
+		for item in review["focus_areas"]:
+			if not isinstance(item, str):
+				message = f"AI 返回结果字段 focus_areas 必须是 str 列表（元素收到 {type(item).__name__}）"
+				break
+	if message is None:
+		return True
+	handle_error_output(
+		ctx, "ai",
+		code="AI_PARSE_ERROR",
+		message=message,
+		recoverable=True,
+		recovery_action="重试（模型输出不稳定时可能发生）",
+	)
+	ctx.exit(1)
+	return False
+
+
 def _fit_missing_detail_item(ctx: click.Context, item: dict[str, Any]) -> dict[str, Any]:
 	security_id = str(item.get("security_id") or "")
 	hint = (
@@ -629,7 +680,7 @@ def ai_config_cmd(ctx: click.Context, provider: str | None, model: str | None, a
 			render=lambda d: render_action_result(
 				d, title="ai config", next_steps=[
 					_hint_command(ctx, "ai local status"),
-					_hint_command(ctx, "ai analyze-jd <security_id>"),
+					_hint_command(ctx, 'ai analyze-jd "<职位描述>" --resume <name>'),
 				]
 			),
 			hints={"next_actions": [
@@ -858,31 +909,73 @@ def ai_config_cmd(ctx: click.Context, provider: str | None, model: str | None, a
 		hints={"next_actions": [
 			_hint_command(ctx, "ai config"),
 			_hint_command(ctx, "ai local status"),
-			_hint_command(ctx, "ai analyze-jd <security_id> --resume <name>"),
+			_hint_command(ctx, "ai analyze-jd --job-id <job_id> --resume <name>"),
 		]},
 	)
 
 
 @ai_group.command("analyze-jd")
-@click.argument("jd_text")
+@click.argument("jd_text", required=False, default=None)
+@click.option("--job-id", default=None, help="从缓存读取职位描述的 job_id")
 @click.option("--resume", "resume_name", required=True, help="对比的本地简历名称")
 @click.pass_context
-def ai_analyze_jd_cmd(ctx: click.Context, jd_text: str, resume_name: str) -> None:
+def ai_analyze_jd_cmd(
+	ctx: click.Context, jd_text: str | None, job_id: str | None, resume_name: str
+) -> None:
 	"""分析职位描述并评估简历匹配度
 
-	JD_TEXT 可以是职位描述文本，也可以是 @文件路径 读取文件内容。
+	JD_TEXT 可以是职位描述文本，也可以是 @文件路径 读取文件内容；也可以改用 --job-id 从缓存读取。
 	"""
+	if jd_text is not None and job_id is not None:
+		handle_error_output(
+			ctx,
+			"ai",
+			code="INVALID_PARAM",
+			message="JD_TEXT 与 --job-id 只能二选一，不能同时提供",
+			recovery_action="只保留 JD_TEXT <职位描述> 或 --job-id <编号> 后重新执行",
+		)
+		ctx.exit(1)
+		return
+
 	svc = _require_ai_service(ctx)
 	if svc is None:
 		return
 
-	# 支持 @file 语法读取文件
-	resolved = _read_text_argument(ctx, jd_text)
-	if resolved is None:
+	if not jd_text and not job_id:
+		search_cmd = _hint_command(ctx, "search <关键词>")
+		handle_error_output(
+			ctx,
+			"ai",
+			code="INVALID_PARAM",
+			message="需要指定 JD_TEXT 或 --job-id",
+			recovery_action=f"补上 JD_TEXT <职位描述> 或 --job-id <编号> 后重试；编号可从 {search_cmd} 的结果中取到",
+			hints={"next_actions": [search_cmd]},
+		)
+		ctx.exit(1)
 		return
-	jd_text = resolved
 
-	_ensure_text_not_blank(ctx, "ai", "职位描述", jd_text, 'ai analyze-jd "<职位描述>" --resume <name>')
+	if job_id:
+		# 缓存内容按原文使用，@file 语法只适用于显式 JD_TEXT。
+		with CacheStore(ctx.obj["data_dir"] / "cache" / "boss_agent.db") as cache:
+			jd_text = cache.get_job_desc(job_id)
+		if not jd_text:
+			handle_error_output(
+				ctx,
+				"ai",
+				code="CACHE_MISS",
+				message=f"job_id '{job_id}' 的职位描述未缓存",
+				recoverable=True,
+				recovery_action=_hint_command(ctx, f"detail <security_id> --job-id {shell_argument(job_id)}"),
+			)
+			ctx.exit(1)
+			return
+	else:
+		resolved = _read_text_argument(ctx, jd_text or "")
+		if resolved is None:
+			return
+		jd_text = resolved
+		_ensure_text_not_blank(ctx, "ai", "职位描述", jd_text, 'ai analyze-jd "<职位描述>" --resume <name>')
+
 	resume_text = _load_resume_text(ctx, resume_name)
 	if resume_text is None:
 		return
@@ -1377,9 +1470,22 @@ def ai_resume_optimize_cmd(ctx: click.Context, resume_name: str, jd_text: str | 
 	"--tone", default="简洁专业", type=click.Choice(["简洁专业", "热情积极", "谨慎稳重"]), help="求职信语气"
 )
 @click.option("--lang", default="zh", type=click.Choice(["zh", "en"]), help="输出语言（zh 中文 / en 英文）")
+@click.option(
+	"--review-rounds",
+	type=click.IntRange(0, 3),
+	default=0,
+	show_default=True,
+	help="评审-修订轮数：0=单次生成（默认），1-3=最多评审轮数，硬上限 3",
+)
 @click.pass_context
 def ai_cover_letter_cmd(
-	ctx: click.Context, resume_name: str, jd_text: str | None, job_id: str | None, tone: str, lang: str
+	ctx: click.Context,
+	resume_name: str,
+	jd_text: str | None,
+	job_id: str | None,
+	tone: str,
+	lang: str,
+	review_rounds: int,
 ) -> None:
 	"""基于本地简历与目标岗位起草求职信/自我介绍（仅草稿，不发送）"""
 	if jd_text is not None and job_id is not None:
@@ -1442,10 +1548,57 @@ def ai_cover_letter_cmd(
 	if result is None:
 		return
 
-	if not _fill_and_validate_ai_result(ctx, result, {
-		"greeting_opener": "", "cover_letter": "", "highlights": [],
-	}):
+	defaults = {"greeting_opener": "", "cover_letter": "", "highlights": []}
+	if not _fill_and_validate_ai_result(ctx, result, defaults):
 		return
+
+	if review_rounds > 0:
+		review_history: list[dict[str, Any]] = []
+		last_rating: int | None = None
+		for round_no in range(1, review_rounds + 1):
+			review_prompt = COVER_LETTER_REVIEW_PROMPT.format(
+				jd_text=jd_text,
+				resume_text=resume_text,
+				tone=tone,
+				lang=lang_label,
+				draft=json.dumps(result, ensure_ascii=False),
+			)
+			review = _call_cover_letter_review(ctx, svc, review_prompt)
+			if review is None:
+				return
+			rating = review["rating"]
+			needs_improvement = review["needs_improvement"]
+			feedback = review["feedback"]
+			focus_areas = list(review["focus_areas"])
+			review_history.append({
+				"round": round_no,
+				"rating": rating,
+				"needs_improvement": needs_improvement,
+				"feedback": feedback,
+				"focus_areas": focus_areas,
+			})
+			last_rating = rating
+			if not needs_improvement or round_no >= review_rounds:
+				break
+			revise_prompt = COVER_LETTER_REVISE_PROMPT.format(
+				jd_text=jd_text,
+				resume_text=resume_text,
+				tone=tone,
+				lang=lang_label,
+				draft=json.dumps(result, ensure_ascii=False),
+				rating=rating,
+				feedback=feedback,
+				focus_areas=json.dumps(focus_areas, ensure_ascii=False),
+			)
+			revised = _call_ai(ctx, svc, revise_prompt)
+			if revised is None:
+				return
+			if not _fill_and_validate_ai_result(ctx, revised, defaults):
+				return
+			result = revised
+		result["review_rounds_used"] = len(review_history)
+		result["review_rating"] = last_rating
+		result["review_history"] = review_history
 	handle_output(
 		ctx, "ai-cover-letter", result,
 		render=lambda d: render_ai_result(d, title="ai-cover-letter"),

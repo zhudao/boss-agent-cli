@@ -12,6 +12,7 @@ from boss_agent_cli.api._base_client import parameter_status_code
 from boss_agent_cli.api.cdp_risk_lock import unlock_operator_actions
 from boss_agent_cli.api.client import PlatformRateLimitError, PlatformRiskError
 from boss_agent_cli.api.models import (
+	company_info_from_brand,
 	dict_items,
 	field_dict,
 	field_list,
@@ -46,6 +47,7 @@ from boss_agent_cli.services.candidate_actions import (
 	candidate_action_provably_unsent,
 	candidate_release_recovery_action,
 	exception_reports_request_unsent,
+	greet_outcome_override,
 	response_provably_unsent,
 	run_candidate_action,
 )
@@ -67,6 +69,7 @@ from boss_agent_cli.services.contact_lookup import (
 	friend_uid,
 )
 from boss_agent_cli.services.friend_list_pages import collect_friend_list_page
+from boss_agent_cli.services.local_day import local_greet_limit_details, local_greet_limit_usage
 from boss_agent_cli.services.output_path import OutputPathProblem, inspect_output_path, prepare_output_path
 from boss_agent_cli.services.pagination import (
 	DEFAULT_EXPORT_COUNT,
@@ -967,6 +970,9 @@ def _classify_action_error(
 	if code == "ACTION_UNCONFIRMED":
 		# 写操作可能已生效：沿用登记表的「先核实、勿重试」契约，不落到「稍后重试」兜底。
 		return code, False, str(ERROR_CODES[code]["recovery_action"])
+	if code == "GREET_LIMIT":
+		# 额度用尽：使用登记表的停止自动打招呼指引，不提示稍后重试。
+		return code, False, str(ERROR_CODES[code]["recovery_action"])
 	if code == "ENDPOINT_DEPRECATED":
 		return code, False, str(ERROR_CODES[code]["recovery_action"])
 	if code == "EXCHANGE_NOT_AVAILABLE":
@@ -1005,6 +1011,7 @@ def _unwrap(
 	context: ActionContext | None = None,
 	write: bool = False,
 	check_command: str | None = None,
+	greet_override: bool = False,
 ) -> Any:
 	"""解包平台响应；失败时转成 ``WorkflowActionError``。
 
@@ -1012,9 +1019,13 @@ def _unwrap(
 	没有生效，必须按「先核对、勿自动重试」处理，且 ``replay_safe=False`` 让
 	runner 的自动重试与 ``--resume`` 都不再重跑该步骤（Issue #990）。
 	"""
-	if platform.is_success(response):
+	override = greet_outcome_override(platform, response) if greet_override else None
+	if platform.is_success(response) and override is None:
 		return platform.unwrap_data(response) or {}
-	code, message = platform.parse_error(response)
+	if override is not None:
+		code, message = override
+	else:
+		code, message = platform.parse_error(response)
 	text = message or fallback
 	risk_commands = _risk_commands(context)
 	code, recoverable, recovery = _classify_action_error(
@@ -1079,6 +1090,7 @@ def _write_call(
 	*,
 	check_command: str | None = None,
 	provably_unsent: Callable[[BaseException], bool] | None = None,
+	greet_override: bool = False,
 ) -> Any:
 	"""发出一次写请求并按写语义解包响应；所有写动作都经由这里。
 
@@ -1139,6 +1151,7 @@ def _write_call(
 			context=context,
 			write=not (precheck or unsent),
 			check_command=check_command,
+			greet_override=greet_override,
 		)
 	except BaseException as exc:
 		if provably_unsent is not None and provably_unsent(exc) and control is not None:
@@ -1197,6 +1210,7 @@ def execute_candidate_detail(
 					"job_id": job_id,
 					"title": field_text(job_info, "jobName"),
 					"company": field_text(brand_info, "brandName"),
+					"company_info": company_info_from_brand(brand_info),
 					"salary": field_text(job_info, "salaryDesc"),
 					"city": field_text(job_info, "cityName"),
 					"experience": field_text(job_info, "experienceName"),
@@ -1455,6 +1469,23 @@ def _candidate_detail(context: ActionContext, inputs: Mapping[str, Any], prior: 
 	return StepResult({"job": data, "result": data})
 
 
+def _raise_local_greet_limit(context: ActionContext, *, limit: int, used: int) -> NoReturn:
+	"""本地每日上限：请求与本地预约都未发生，按确定性失败落盘。"""
+	contract = ERROR_CODES["LOCAL_GREET_LIMIT"]
+	config_cmd = _hint_command(context, "config set daily_greet_limit 20")
+	raise WorkflowActionError(
+		"LOCAL_GREET_LIMIT",
+		"已达到本地每日打招呼上限",
+		recoverable=bool(contract["recoverable"]),
+		recovery_action=(
+			"明日再试（按本地日历日），或提高配置 daily_greet_limit"
+			f"（如 {config_cmd}；0 表示不限制）"
+		),
+		details=local_greet_limit_details(limit, used),
+		auto_retry=False,
+	)
+
+
 def _raise_local_state_write_failed(message: str, details: dict[str, Any]) -> NoReturn:
 	"""平台已确认成功、本地记账失败：不得回成可重试的 NETWORK_ERROR。"""
 	contract = ERROR_CODES["LOCAL_STATE_WRITE_FAILED"]
@@ -1578,6 +1609,10 @@ def _candidate_greet(context: ActionContext, inputs: Mapping[str, Any], prior: M
 	with CacheStore(context.data_dir / "cache" / "boss_agent.db") as cache:
 		if cache.is_greeted(security_id, job_id=job_id, account=account):
 			raise WorkflowActionError("ALREADY_GREETED", "已向该招聘者打过招呼")
+		limit, used = local_greet_limit_usage(context.config, cache)
+		if limit > 0 and used >= limit:
+			# 与 boss greet 同口径：本地预检拦截在平台调用与预约之前。
+			_raise_local_greet_limit(context, limit=limit, used=used)
 		with context.candidate_platform() as platform:
 			try:
 				data = run_candidate_action(
@@ -1591,6 +1626,7 @@ def _candidate_greet(context: ActionContext, inputs: Mapping[str, Any], prior: M
 						platform,
 						lambda: platform.greet(security_id, job_id, message),
 						"打招呼失败",
+						greet_override=True,
 					),
 				)
 			except CandidateActionBlocked as blocked:
@@ -2510,7 +2546,7 @@ def _crawl_partial_details(data: Any) -> dict[str, Any]:
 	if not isinstance(data, Mapping):
 		return {}
 	details: dict[str, Any] = {}
-	for key in ("run_id", "status", "next_page", "pages_completed", "jobs_seen", "detail_checks", "output_paths"):
+	for key in ("run_id", "status", "next_page", "pages_completed", "jobs_seen", "detail_checks", "output_paths", "list_stop_reason", "zero_new_pages"):
 		if key in data:
 			details[key] = data[key]
 	checkpoint = data.get("checkpoint")
@@ -2567,6 +2603,21 @@ def _crawl_outcome_result(outcome: Any, cache: CacheStore | None = None) -> Step
 	# stopped 本身已是终态，不依赖错误文案是否含 stop token：文案漂移时
 	# 旧判定会落进通用 NETWORK_ERROR 并让 runner 自动重放 crawl_resume，
 	# 而该步骤带 clear_stop=True，等于撤销用户刚发出的停止（Issue #3303）。
+	if (
+		outcome.status == "stopped"
+		and not stop_pending
+		and getattr(outcome, "list_stop_reason", "") == "saturation_guard"
+	):
+		return StepResult(
+			data,
+			status=WorkflowStatus.WAITING_INPUT,
+			next_action=resume_command,
+			artifacts=tuple(outcome.output_paths.values()),
+			operator_actions=(
+				"连续列表页没有新增职位，已触发饱和保护。",
+				f"可执行 {resume_command} 从下一页继续采集。",
+			),
+		)
 	if outcome.status in {"workflow_stopped", "stopped"}:
 		raise WorkflowActionError(
 			"WORKFLOW_STOPPED",
@@ -2957,6 +3008,7 @@ def _crawl_start(context: ActionContext, inputs: Mapping[str, Any], prior: Mappi
 			max_details=crawl_int_setting(crawl_config, "max_details", 50),
 			max_seconds=crawl_int_setting(crawl_config, "max_seconds", 600),
 			max_retries=crawl_int_setting(crawl_config, "max_retries", 1, minimum=0),
+			saturation_pages=crawl_int_setting(crawl_config, "saturation_pages", 3),
 		)
 	except (TypeError, ValueError) as exc:
 		# 手工编辑 config.json 写坏 crawl 段时不能落成可重试的 NETWORK_ERROR：

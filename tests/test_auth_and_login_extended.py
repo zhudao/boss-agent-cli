@@ -60,13 +60,30 @@ def test_machine_id_linux_file_missing_falls_back_to_hostname(tmp_path, monkeypa
 		patch("boss_agent_cli.auth.token_store.Path") as mock_path_cls,
 	):
 		fake_machine_file = MagicMock()
-		fake_machine_file.exists.return_value = False
+		fake_machine_file.read_text.side_effect = FileNotFoundError
 		mock_path_cls.return_value = fake_machine_file
 
 		result = store._get_machine_id()
 		# fallback 是 sha256 hex 字符串，长度 64
 		assert len(result) == 64
 		assert all(c in "0123456789abcdef" for c in result)
+
+
+def test_machine_id_linux_permission_error_does_not_fallback(tmp_path, monkeypatch):
+	"""Linux 上 machine-id 权限错误必须保留，不能改用不同的 fallback ID。"""
+	monkeypatch.delenv("BOSS_AGENT_MACHINE_ID", raising=False)
+	store = _make_store(tmp_path)
+
+	with (
+		patch("boss_agent_cli.auth.token_store.platform.system", return_value="Linux"),
+		patch("boss_agent_cli.auth.token_store.Path") as mock_path_cls,
+	):
+		fake_machine_file = MagicMock()
+		fake_machine_file.read_text.side_effect = PermissionError("permission denied")
+		mock_path_cls.return_value = fake_machine_file
+
+		with pytest.raises(PermissionError, match="permission denied"):
+			store._get_machine_id()
 
 
 def test_machine_id_windows_reg_query(tmp_path, monkeypatch):
@@ -280,6 +297,47 @@ def test_login_missing_browser_kernel_recovery_is_patchright_install(mock_auth_c
 	assert parsed["error"]["code"] == "BROWSER_KERNEL_MISSING"
 	assert parsed["error"]["recovery_action"] == install
 	assert install in parsed["hints"]["next_actions"]
+
+
+@patch("boss_agent_cli.commands.login.AuthManager")
+def test_login_browser_start_failed_is_non_retryable(mock_auth_cls):
+	"""本地浏览器非内核启动失败应返回不可重试的 BROWSER_START_FAILED 七键信封。"""
+	from boss_agent_cli.services.browser_runtime import BrowserStartupError
+
+	mock_auth = MagicMock()
+	mock_auth.login.side_effect = BrowserStartupError(
+		RuntimeError("error while loading shared libraries: libnss3.so: cannot open shared object file")
+	)
+	mock_auth_cls.return_value = mock_auth
+
+	runner = CliRunner()
+	result = runner.invoke(cli, ["login"])
+	assert result.exit_code == 1
+	parsed = json.loads(result.output)
+	assert set(parsed) == {
+		"ok",
+		"schema_version",
+		"command",
+		"data",
+		"pagination",
+		"error",
+		"hints",
+	}
+	assert parsed["ok"] is False
+	error = parsed["error"]
+	assert error["code"] == "BROWSER_START_FAILED"
+	assert error["recoverable"] is False
+	assert "boss" in error["recovery_action"]
+	assert "doctor" in error["recovery_action"]
+	assert "不要自动重试" in error["recovery_action"]
+	assert error["recovery_action"] != "重试"
+	details = error["details"]
+	assert details["origin"] == "local_startup"
+	assert details["request_attempted"] is False
+	assert details["request_sent"] is False
+	assert details["response_received"] is False
+	assert "libnss3.so" in details["cause"]
+	assert any("doctor" in action for action in parsed["hints"]["next_actions"])
 
 
 @patch("boss_agent_cli.commands.login.AuthManager")

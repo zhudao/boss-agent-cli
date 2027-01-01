@@ -51,6 +51,7 @@ from boss_agent_cli.output import (
 )
 from boss_agent_cli.schema.error_codes import ERROR_CODES
 from boss_agent_cli.services.browser_runtime import (
+	BrowserStartupError,
 	is_browser_kernel_missing,
 	patchright_headless_shell_command,
 	patchright_install_command,
@@ -414,6 +415,7 @@ _REGISTRY_COMMANDS: dict[str, str] = {
 	"boss chat": "chat",
 	"boss clean --risk-lock": "clean --risk-lock",
 	"boss config reset": "config reset",
+	"boss config set": "config set",
 	"boss crawl configure": "crawl configure",
 	"boss crawl results": "crawl results",
 	"boss crawl resume": "crawl resume",
@@ -588,6 +590,38 @@ def handle_browser_kernel_missing(ctx: Any, command: str, exc: Exception) -> Non
 			"operator_actions": [
 				f"浏览器内核安装完成后重新执行原命令；缺的是 headless shell 时运行 {headless_command}",
 				f"仍失败时先跑 {doctor} 核对所需修订版与本机已安装版本",
+			],
+		},
+	)
+
+
+def handle_browser_start_failed(ctx: Any, command: str, exc: BrowserStartupError) -> None:
+	"""本地浏览器 / 系统依赖启动失败的统一出口：不可重试的 BROWSER_START_FAILED。
+
+	与 ``handle_browser_kernel_missing`` 同属确定性失败，但原因不是内核缺失：
+	缺少 ``libnss3.so`` 等共享库、浏览器文件无执行权限、启动器立即退出等本地
+	环境问题都发生在任何平台请求之前（``request_sent=False``）。重试或换通道
+	只会复现同一结果，必须让 Agent 看到 ``recoverable=False`` 并去跑
+	``boss doctor`` 排查浏览器内核与系统依赖。异常文本已在 BrowserStartupError
+	构造时脱敏并压成一行，这里只透传脱敏后的诊断原因。
+	"""
+	recoverable, recovery_action = error_contract_for_code("BROWSER_START_FAILED")
+	doctor = boss_command_for_ctx(ctx, "doctor", include_data_dir=True)
+	cause = exc.cause
+	details: dict[str, Any] = {"cause": cause, **exc.details()}
+	handle_error_output(
+		ctx,
+		command,
+		code="BROWSER_START_FAILED",
+		message=f"本地浏览器或系统依赖启动失败: {cause}",
+		recoverable=recoverable,
+		recovery_action=recovery_action,
+		details=details,
+		hints={
+			"next_actions": [doctor],
+			"operator_actions": [
+				f"本地浏览器或系统依赖启动失败，不要自动重试；先运行 {doctor} 检查浏览器内核与系统依赖",
+				"按错误详情中的原因（如缺失的共享库或执行权限）修复后，再手动重新执行原命令",
 			],
 		},
 	)
@@ -1190,6 +1224,14 @@ def render_job_detail(data: dict[str, Any], *, greet_command: str | None = None)
 	edu = job_field_text(data, "education")
 	city = job_field_text(data, "city")
 	company = job_field_text(data, "company")
+	company_info_parts: list[str] = []
+	raw_company_info = data.get("company_info")
+	if isinstance(raw_company_info, dict):
+		for key in ("industry", "scale", "stage"):
+			value = _detail_scalar(raw_company_info.get(key))
+			if value:
+				company_info_parts.append(f"{key}: {escape_markup(value)}")
+	company_info_line = f"\n{' | '.join(company_info_parts)}" if company_info_parts else ""
 	boss = job_field_text(data, "boss_name")
 	boss_title = job_field_text(data, "boss_title")
 	desc = _detail_scalar(data.get("description"))
@@ -1208,7 +1250,7 @@ def render_job_detail(data: dict[str, Any], *, greet_command: str | None = None)
 		f"exp: {exp} | edu: {edu} | city: {city}\n"
 		f"skills: {skill_str}\n"
 		f"\n"
-		f"[bold green]company:[/bold green] {company}\n"
+		f"[bold green]company:[/bold green] {company}{company_info_line}\n"
 		f"\n"
 		f"[bold magenta]boss:[/bold magenta] {boss_line}\n"
 	)
@@ -1225,6 +1267,14 @@ def render_job_detail(data: dict[str, Any], *, greet_command: str | None = None)
 
 	panel = Panel(text, title="job detail", border_style="cyan")
 	console.print(panel)
+
+	# --share-text 的纯文本分享卡单独成块展示；用 Text 按字面渲染，职位标题或
+	# 描述里的方括号不会被 Rich 当作样式标签解析。
+	raw_share = data.get("share_text")
+	if isinstance(raw_share, str):
+		share_text = strip_control(sanitize_surrogates(raw_share)).strip()
+		if share_text:
+			console.print(Panel(Text(share_text), title="share text", border_style="green"))
 
 	# 编号绑定的是索引快照，不是职位本身：把来源和保存时间放在详情下方，
 	# 重搜之后一眼就能看出这条编号是不是已经指向另一次搜索。
@@ -2219,6 +2269,10 @@ def handle_auth_errors(command_name: str) -> Callable[[Callable[..., Any]], Call
 						],
 					},
 				)
+			except BrowserStartupError as e:
+				# 本地浏览器 / 系统依赖启动失败发生在任何平台请求之前：确定性、不可重试，
+				# 不能落进下面的通用 NETWORK_ERROR +「重试」让 Agent 无限重试。
+				handle_browser_start_failed(ctx, command_name, e)
 			except CacheDatabaseInvalid as e:
 				# 缓存库损坏（含取数阶段才暴露的坏页）是确定性本地失败：给登记表的
 				# 「备份后删库」指引，不能兜成 NETWORK_ERROR +「重试」让 Agent 在

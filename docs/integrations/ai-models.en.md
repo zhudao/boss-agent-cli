@@ -159,13 +159,14 @@ Error codes you may see:
 
 ## Related commands
 
-- `boss ai analyze-jd <jd>` - JD match analysis
+- `boss ai analyze-jd <jd> --resume <resume>` or `boss ai analyze-jd --job-id <job_id> --resume <resume>` - JD match analysis (JD text or cached job_id, one of the two)
 - `boss ai polish <resume>` - general resume polishing
 - `boss ai optimize <resume> --jd <jd>` - role-targeted resume optimization
 - `boss ai suggest <resume> --jd <jd>` - job-search improvement suggestions
 - `boss ai reply <message>` - draft replies for recruiter messages
 - `boss ai interview-prep <jd>` - mock interview question generation
 - `boss ai chat-coach <chat>` - chat coaching and guidance
+- `boss ai cover-letter <resume> --jd <jd> [--review-rounds 0-3]` - cover letter draft (optional bounded review-revise loop, 0 reviews by default)
 - `boss ai local status` - show local model configuration, recommendations, and import registry
 - `boss ai local configure --runtime ollama --model <model-name>` - configure a local OpenAI-compatible model service
 - `boss ai local pull --model <model-name> --confirm-download` - download local model weights

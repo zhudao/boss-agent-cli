@@ -362,13 +362,14 @@ def config_set_cmd(ctx: click.Context, key: str, value: str) -> None:
 				crawl_int_setting(parsed_value, "max_details", 50)
 				crawl_int_setting(parsed_value, "max_seconds", 600)
 				crawl_int_setting(parsed_value, "max_retries", 1, minimum=0)
+				crawl_int_setting(parsed_value, "saturation_pages", 3)
 				crawl_chrome_path(parsed_value.get("chrome_path"))
 				raw_port = parsed_value.get("cdp_port")
 				if raw_port is not None:
 					crawl_cdp_port(raw_port)
 			except (TypeError, ValueError) as exc:
 				raise ValueError(f"crawl 配置无效: {exc}") from exc
-		if key.startswith("request_") or key == "batch_greet_delay":
+		if key.startswith("request_") or key in ("batch_greet_delay", "daily_greet_limit"):
 			# Validate the edited field without preventing repairs of other bad fields.
 			validate_request_config({**DEFAULTS, key: parsed_value})
 		if key == "cdp_url" and parsed_value is not None and not is_valid_cdp_url(parsed_value):

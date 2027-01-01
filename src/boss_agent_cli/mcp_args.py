@@ -65,10 +65,15 @@ _EXPLICIT_EMPTY_KEYS: frozenset[tuple[str, str]] = frozenset(
 		("search", "welfare"),
 		("search", "active"),
 		("search", "job_type"),
+		# CLI 在请求平台前拒绝显式空的 --exclude-company（Issue #2615 同类）：
+		# 映射层吞掉空串会让调用方以为排除已生效。
+		("search", "exclude_company"),
 		# 三个 AI 命令对显式空简历名有 INVALID_PARAM 诊断（Issue #1951）：
 		# 映射层丢弃空串会让调用方以为指定的简历生效，实际按「未指定」生成
 		# （Issue #2176）。
 		("ai_reply", "resume"),
+		("ai_analyze_jd", "jd_text"),
+		("ai_analyze_jd", "job_id"),
 		("ai_resume_optimize", "jd_text"),
 		("ai_resume_optimize", "job_id"),
 		("ai_cover_letter", "jd_text"),
@@ -80,6 +85,8 @@ _EXPLICIT_EMPTY_KEYS: frozenset[tuple[str, str]] = frozenset(
 		("batch_greet", "salary"),
 		("batch_greet", "experience"),
 		("batch_greet", "education"),
+		("batch_greet", "message"),
+		("batch_greet", "exclude_keyword"),
 		("hr_candidates", "city"),
 		("hr_candidates", "job_id"),
 	}
@@ -333,6 +340,7 @@ def invocation_plan(tool_name: str, arguments: dict[str, Any]) -> InvocationPlan
 			for opt in ("city", "salary", "experience", "education", "industry", "scale", "stage", "welfare", "active"):
 				_optional(args, f"--{opt}", opt, arguments, command=name)
 			_optional(args, "--job-type", "job_type", arguments, command=name)
+			_optional(args, "--exclude-company", "exclude_company", arguments, command=name)
 			if "page" in arguments:
 				args.extend(_option_pair("--page", str(arguments["page"])))
 			if arguments.get("no_cache"):
@@ -409,6 +417,8 @@ def invocation_plan(tool_name: str, arguments: dict[str, Any]) -> InvocationPlan
 				args.extend(_option_pair("--job-id", arguments["job_id"]))
 			if arguments.get("lid"):
 				args.extend(_option_pair("--lid", str(arguments["lid"])))
+			if arguments.get("share_text") is True:
+				args.append("--share-text")
 			return (_literal_positionals(args))[len(route):]
 
 		return InvocationPlan(route, render_tail)
@@ -533,6 +543,10 @@ def invocation_plan(tool_name: str, arguments: dict[str, Any]) -> InvocationPlan
 			for opt in ("city", "salary", "experience", "education", "industry", "scale", "stage"):
 				_optional(args, f"--{opt}", opt, arguments, command=name)
 			_optional(args, "--job-type", "job_type", arguments)
+			_optional(args, "--message", "message", arguments, command=name)
+			_optional(args, "--exclude-keyword", "exclude_keyword", arguments, command=name)
+			if arguments.get("skip_direct_post"):
+				args.append("--skip-direct-post")
 			# MCP 侧参数名是 limit，CLI 选项名是 --count。默认值要显式下发：不传就落到
 			# CLI 的默认 10，比工具声明的 5 多打一倍招呼。
 			args.extend(_option_pair("--count", str(arguments.get("limit", 5))))
@@ -930,10 +944,13 @@ def invocation_plan(tool_name: str, arguments: dict[str, Any]) -> InvocationPlan
 		route = ('ai', 'analyze-jd',)
 
 		def render_tail() -> list[str]:
-			return (_literal_positionals(
-				[*route, arguments["jd_text"], *_option_pair("--resume", arguments["resume"])],
-				start=2,
-			))[len(route):]
+			args = [*route]
+			# 位置参数 jd_text 可选；显式空串按登记表原样下发，交由 CLI 诊断。
+			if "jd_text" in arguments:
+				args.append(arguments["jd_text"])
+			_optional(args, "--job-id", "job_id", arguments, command=name)
+			args.extend(_option_pair("--resume", arguments["resume"]))
+			return (_literal_positionals(args, start=2, count=1 if "jd_text" in arguments else 0))[len(route):]
 
 		return InvocationPlan(route, render_tail)
 
@@ -1001,6 +1018,8 @@ def invocation_plan(tool_name: str, arguments: dict[str, Any]) -> InvocationPlan
 			_optional(args, "--job-id", "job_id", arguments, command=name)
 			_optional(args, "--tone", "tone", arguments)
 			_optional(args, "--lang", "lang", arguments)
+			if "review_rounds" in arguments:
+				args.extend(_option_pair("--review-rounds", str(arguments["review_rounds"])))
 			return (_literal_positionals(args, start=2))[len(route):]
 
 		return InvocationPlan(route, render_tail)

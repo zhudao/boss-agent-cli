@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 import click
 import pytest
 
+from boss_agent_cli.api.httpx_helpers import OutboundRequestBlocked
 from boss_agent_cli.api.proxy import ProxyConfigurationError
 from boss_agent_cli.auth.manager import AuthManager, TokenRefreshFailed
 from boss_agent_cli.commands._login_errors import classify_login_error
@@ -16,6 +17,20 @@ def _make_store(token: dict | None = None):
 	lock.__exit__.return_value = None
 	store.refresh_lock.return_value = lock
 	return store
+
+
+def test_login_does_not_downgrade_when_outbound_guard_blocks_cookie_check(tmp_path):
+	manager = AuthManager(tmp_path)
+	with (
+		patch("boss_agent_cli.auth.manager.extract_cookies", return_value={"cookies": {"wt2": "cookie"}}),
+		patch.object(manager, "_verify_cookie", side_effect=OutboundRequestBlocked("blocked")),
+		patch("boss_agent_cli.auth.manager.probe_cdp") as probe,
+		patch("boss_agent_cli.auth.manager.login_via_browser") as browser,
+	):
+		with pytest.raises(OutboundRequestBlocked):
+			manager.login()
+	probe.assert_not_called()
+	browser.assert_not_called()
 
 
 @patch("boss_agent_cli.auth.manager.TokenStore")
@@ -65,6 +80,22 @@ def test_login_uses_valid_cookie_without_fallback(
 	mock_login_via_browser.assert_not_called()
 	store.save.assert_called_once_with(cookie_token)
 	assert result["_method"] == "Cookie 提取"
+
+
+@patch("boss_agent_cli.auth.manager.TokenStore")
+@patch("boss_agent_cli.auth.manager.login_via_browser")
+@patch("boss_agent_cli.auth.manager.probe_cdp", return_value=True)
+@patch("boss_agent_cli.auth.manager.extract_cookies", return_value=None)
+@patch("boss_agent_cli.auth.manager.AuthManager._cdp_login", side_effect=ProxyConfigurationError("HTTPS_PROXY"))
+def test_login_preserves_cdp_proxy_configuration_error(
+	mock_cdp_login, mock_extract, mock_probe_cdp, mock_login_via_browser, mock_store_cls, tmp_path
+):
+	manager = AuthManager(tmp_path)
+
+	with pytest.raises(ProxyConfigurationError):
+		manager.login(timeout=30)
+
+	mock_login_via_browser.assert_not_called()
 
 
 @patch("boss_agent_cli.auth.manager.TokenStore")

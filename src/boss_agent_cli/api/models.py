@@ -69,6 +69,24 @@ def field_list(data: Any, key: str) -> list[Any]:
 	return value if isinstance(value, list) else []
 
 
+def text_field_list(data: Any, key: str) -> list[str]:
+	"""取平台文本列表并逐元素归一，丢弃空值与不可展示值。"""
+	items = field_list(data, key)
+	result: list[str] = []
+	for item in items:
+		if item is None or isinstance(item, (dict, list, tuple)):
+			continue
+		if isinstance(item, float) and not math.isfinite(item):
+			continue
+		if isinstance(item, bool):
+			result.append("true" if item else "false")
+		else:
+			text = safe_text(item)
+			if text:
+				result.append(text)
+	return result
+
+
 def dict_items(value: Any) -> list[dict[str, Any]]:
 	"""取列表里的对象元素：跳过 null / 数字 / 字符串等漂移元素（Issue #1141）。
 
@@ -198,8 +216,8 @@ class JobItem:
 			district=field_text(raw, "areaDistrict"),
 			experience=field_text(raw, "jobExperience"),
 			education=field_text(raw, "jobDegree"),
-			skills=field_list(raw, "skills"),
-			welfare=field_list(raw, "welfareList"),
+			skills=text_field_list(raw, "skills"),
+			welfare=text_field_list(raw, "welfareList"),
 			industry=field_text(raw, "brandIndustry"),
 			scale=field_text(raw, "brandScaleName"),
 			stage=field_text(raw, "brandStageName"),
@@ -215,7 +233,7 @@ class JobItem:
 			employment_type=employment_type_from_raw(raw_job_type),
 			days_per_week=field_text(raw, "daysPerWeekDesc"),
 			least_month=field_text(raw, "leastMonthDesc"),
-			job_labels=field_list(raw, "jobLabels"),
+			job_labels=text_field_list(raw, "jobLabels"),
 			boss_active_desc=_active_desc(raw.get("activeTimeDesc")),
 		)
 
@@ -248,6 +266,21 @@ class JobItem:
 			"greeted": self.greeted,
 			"job_url": self.job_url,
 		}
+
+
+def company_info_from_brand(brand_info: Any) -> dict[str, str]:
+	"""把平台 ``brandComInfo`` 归一为固定三键的公司信息。
+
+	缺失、类型漂移、非有限数与纯空白都按空串处理，保证 httpx 详情、
+	浏览器卡片通道与 ``JobDetail.from_api`` 输出同一形状。
+	"""
+	info = brand_info if isinstance(brand_info, dict) else {}
+	values = {
+		"industry": field_text(info, "industryName"),
+		"scale": field_text(info, "scaleName"),
+		"stage": field_text(info, "stageName"),
+	}
+	return {key: text if text.strip() else "" for key, text in values.items()}
 
 
 @dataclass
@@ -296,11 +329,7 @@ class JobDetail:
 			days_per_week=field_text(job_info, "daysPerWeekDesc"),
 			least_month=field_text(job_info, "leastMonthDesc"),
 			pay_type=field_text(job_info, "payTypeDesc"),
-			company_info={
-				"industry": field_text(brand_info, "industryName"),
-				"scale": field_text(brand_info, "scaleName"),
-				"stage": field_text(brand_info, "stageName"),
-			},
+			company_info=company_info_from_brand(brand_info),
 		)
 
 	def to_dict(self) -> dict[str, Any]:

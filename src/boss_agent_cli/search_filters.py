@@ -6,6 +6,7 @@ Centralizes filtering logic shared by search, batch-greet, and export commands.
 import difflib
 import re
 import threading
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -201,11 +202,102 @@ def resolve_active_level(value: str | None) -> str | None:
 	return level
 
 
+# 数值型相对时间文案（如「5分钟前活跃」「10天前活跃」）：平台除了固定文案外
+# 还可能返回这类带数字的写法。只识别明确的相对时间文案并折算成距今天数，
+# 再套用现有等级；不认识的文案仍返回 None（继续按 unknown 排除）。
+_ACTIVE_DESC_REL_RE = re.compile(r"^(\d+)(分钟|小时|天|日|周|个月|年)(前|内)?(?:活跃)?$")
+_ACTIVE_DESC_JUST_NOW_TEXTS = frozenset({"刚刚活跃", "现在活跃", "当前活跃"})
+_ACTIVE_DESC_FIXED_DAYS: dict[str, int] = {
+	"昨天活跃": 1,
+	"昨日活跃": 1,
+	"前天活跃": 2,
+	"上个月活跃": 30,
+	"上月活跃": 30,
+}
+# 超过 6 位的数字统一按上限处理：既避免 int() 的 4300 位限制与浮点溢出，
+# 也足够让天 / 周 / 月 / 年都落到「半年前活跃」以下。
+_ACTIVE_DESC_COUNT_DIGITS = 6
+_ACTIVE_DESC_COUNT_CAP = 999_999
+
+
+def _parse_active_desc_count(digits: str) -> int:
+	normalized = digits.lstrip("0") or "0"
+	if len(normalized) > _ACTIVE_DESC_COUNT_DIGITS:
+		return _ACTIVE_DESC_COUNT_CAP
+	try:
+		return int(normalized)
+	except (ValueError, OverflowError):
+		# 与 parse_salary_range 同口径：异常数字串不能让整次搜索失败。
+		return _ACTIVE_DESC_COUNT_CAP
+
+
+def _parse_active_desc_days(text: str) -> int | float | None:
+	"""把数值型相对时间文案折算成距今天数；不认识返回 None。
+
+	分钟 / 小时级以及「刚刚 / 现在 / 当前 + 活跃」返回 float（按口径归刚活跃），
+	「0 天」返回 int 0（视为今日）；其余单位折算成非负 int 天数。
+	"""
+	if text in _ACTIVE_DESC_JUST_NOW_TEXTS:
+		return 0.0
+	if text in _ACTIVE_DESC_FIXED_DAYS:
+		return _ACTIVE_DESC_FIXED_DAYS[text]
+	match = _ACTIVE_DESC_REL_RE.fullmatch(text)
+	if match is None:
+		return None
+	digits, unit, direction = match.group(1), match.group(2), match.group(3)
+	if unit in ("分钟", "小时"):
+		if direction != "前":
+			return None
+		per_day = 1440 if unit == "分钟" else 24
+		return _parse_active_desc_count(digits) / per_day
+	if unit in ("天", "日", "周"):
+		if direction not in ("前", "内"):
+			return None
+		multiplier = 1 if unit in ("天", "日") else 7
+		return _parse_active_desc_count(digits) * multiplier
+	if unit == "个月":
+		# 认「N个月前/内(活跃)」以及「N个月(活跃)」这类写法。
+		if direction not in (None, "前", "内"):
+			return None
+		return _parse_active_desc_count(digits) * 30
+	if direction != "前":  # unit == "年"，只认「N年前(活跃)」
+		return None
+	return _parse_active_desc_count(digits) * 365
+
+
+def _active_rank_for_days(days: int | float) -> int:
+	if isinstance(days, float):
+		return 7
+	if days <= 0:
+		return 6
+	if days <= 3:
+		return 5
+	if days <= 7:
+		return 4
+	if days <= 14:
+		return 3
+	if days <= 30:
+		return 2
+	if days <= 180:
+		return 1
+	return 0
+
+
 def active_desc_rank(desc: Any) -> int | None:
-	"""activeTimeDesc 文案对应的等级；不认识的文案返回 None。"""
+	"""activeTimeDesc 文案对应的等级；不认识的文案返回 None。
+
+	固定文案精确匹配优先；数值型相对时间文案折算成距今天数后映射到同一等级。
+	"""
 	if not isinstance(desc, str):
 		return None
-	return _ACTIVE_DESC_RANK.get(re.sub(r"\s+", "", desc))
+	text = re.sub(r"\s+", "", desc)
+	rank = _ACTIVE_DESC_RANK.get(text)
+	if rank is not None:
+		return rank
+	days = _parse_active_desc_days(text)
+	if days is None:
+		return None
+	return _active_rank_for_days(days)
 
 
 def list_active_decision(raw_item: dict[str, Any], level: str) -> tuple[str, str]:
@@ -359,6 +451,85 @@ def parse_boss_search_url(search_url: str) -> ParsedSearchUrl:
 
 def _split_multi_value(value: str) -> list[str]:
 	return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def parse_exclude_keywords(value: str | None) -> tuple[str, ...]:
+	"""解析逗号分隔的本地职位标题排除关键词（大小写不敏感子串匹配）。
+
+	只用于本地筛选，不会发送给平台；显式传入空串 / 纯空白 / 只有分隔符时
+	按参数错误拒绝，避免调用方以为排除已生效。不可按 UTF-8 编码的字符同样
+	在入口拒绝（Issue #2528）。
+	"""
+	ensure_text_encodable("排除关键词", value)
+	if value is None:
+		return ()
+	parts = _split_multi_value(value)
+	if not parts:
+		raise ValueError("排除关键词不能为空；多个关键词用逗号分隔")
+	seen: set[str] = set()
+	keywords: list[str] = []
+	for part in parts:
+		folded = part.casefold()
+		if folded in seen:
+			continue
+		seen.add(folded)
+		keywords.append(part)
+	return tuple(keywords)
+
+
+def parse_company_filters(raw: str | None) -> tuple[str, ...]:
+	"""解析本地排除公司名（英文逗号 / 中文逗号 / 顿号分隔，大小写不敏感）。
+
+	只用于搜索结果本地过滤，不会发送给平台；拆分后去除首尾空白、忽略空项，
+	按 casefold 去重并保留首次出现的写法。显式传入空串、纯空白或只有分隔符时
+	按参数错误拒绝，避免调用方以为排除已生效。
+	"""
+	ensure_text_encodable("排除公司", raw)
+	if raw is None:
+		return ()
+	if not isinstance(raw, str):
+		raise ValueError("排除公司名必须是字符串")
+	parts = [part.strip() for part in raw.replace("，", ",").replace("、", ",").split(",")]
+	companies = [part for part in parts if part]
+	if not companies:
+		raise ValueError("排除公司名不能为空；多个公司名用逗号或顿号分隔")
+	seen: set[str] = set()
+	unique: list[str] = []
+	for company in companies:
+		folded = company.casefold()
+		if folded in seen:
+			continue
+		seen.add(folded)
+		unique.append(company)
+	return tuple(unique)
+
+
+def filter_jobs_by_company(
+	items: list[dict[str, Any]],
+	exclude_companies: Iterable[str],
+) -> list[dict[str, Any]]:
+	"""按公司名本地排除职位：大小写不敏感子串匹配，任一排除词命中即剔除。
+
+	只检查 ``company`` 字段，且字段必须是字符串；缺失、``None``、数字或非对象
+	条目原样保留，不崩溃。不做拼音、别名或模糊匹配。
+	"""
+	terms = [
+		term.strip().casefold()
+		for term in exclude_companies
+		if isinstance(term, str) and term.strip()
+	]
+	if not terms:
+		return list(items)
+	filtered: list[dict[str, Any]] = []
+	for item in items:
+		if isinstance(item, dict):
+			company = item.get("company")
+			if isinstance(company, str):
+				folded = company.casefold()
+				if any(term in folded for term in terms):
+					continue
+		filtered.append(item)
+	return filtered
 
 
 def resolve_lookup_codes(
@@ -581,6 +752,10 @@ class SearchFilterCriteria:
 	stage: str | None = None
 	job_type: str | None = None
 	raw_params: dict[str, str] = field(default_factory=dict)
+	# 本地投递前筛选：关键词匹配职位标题（大小写不敏感子串），不发送给平台。
+	exclude_keywords: tuple[str, ...] = ()
+	# 只跳过平台原始字段 atsDirectPost 严格为 True 的 ATS 直投岗位。
+	skip_direct_post: bool = False
 
 
 @dataclass
@@ -697,6 +872,22 @@ def prefilter_job(
 		item_edu = raw_item.get("jobDegree", "")
 		if not meets_education_threshold(item_edu, criteria.education):
 			reasons.append(f"学历不足: {item_edu} < {criteria.education}")
+
+	# 本地排除关键词：只匹配职位标题（raw jobName 即 JobItem.title），大小写不敏感。
+	if criteria.exclude_keywords:
+		raw_title = raw_item.get("jobName")
+		if not isinstance(raw_title, str):
+			raw_title = raw_item.get("title")
+		title_text = raw_title if isinstance(raw_title, str) else ""
+		folded_title = title_text.casefold()
+		for keyword in criteria.exclude_keywords:
+			if keyword and keyword.casefold() in folded_title:
+				reasons.append(f"职位标题命中排除关键词: {keyword}")
+				break
+
+	# ATS 直投：只认平台原始字段严格布尔 True；缺失 / False / 字符串 "true" / 1 都放行。
+	if criteria.skip_direct_post and raw_item.get("atsDirectPost") is True:
+		reasons.append("ATS 直投岗位已跳过")
 
 	_, job_type_reasons = prefilter_platform_job_type(raw_item, criteria, platform_name=platform_name)
 	reasons.extend(job_type_reasons)

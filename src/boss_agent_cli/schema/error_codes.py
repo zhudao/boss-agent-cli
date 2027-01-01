@@ -28,6 +28,13 @@ ERROR_CODES: dict[str, dict[str, Any]] = {
 		"replay_safe": False,
 		"outcome_unknown": True,
 	},
+	"MESSAGE_NOT_SENT": {
+		"message": "消息发送前置条件未满足，本次没有发送消息，可以安全重试",
+		"recoverable": True,
+		"recovery_action": "修复聊天页面状态后重试；本次请求未发送，无需先核对平台记录",
+		"replay_safe": True,
+		"outcome_unknown": False,
+	},
 	"LOCAL_STATE_WRITE_FAILED": {
 		"message": "本地状态保存失败，本次平台操作结果需结合详情判断，禁止自动重发",
 		"recoverable": False,
@@ -150,6 +157,11 @@ ERROR_CODES: dict[str, dict[str, Any]] = {
 		"recoverable": True,
 		"recovery_action": "boss doctor",
 	},
+	"BROWSER_START_FAILED": {
+		"message": "本地浏览器或系统依赖启动失败",
+		"recoverable": False,
+		"recovery_action": "本地浏览器或系统依赖启动失败：先运行 boss doctor 检查浏览器内核与系统依赖，修复后手动重新执行，不要自动重试",
+	},
 	"BROWSER_KERNEL_MISSING": {
 		"message": "patchright 浏览器内核缺失或与所需修订版不匹配",
 		"recoverable": True,
@@ -243,6 +255,12 @@ ERROR_CODES: dict[str, dict[str, Any]] = {
 		"recoverable": False,
 		# 平台按职位/账号限制主动沟通人数：等待权益恢复，不能自动重发。
 		"recovery_action": "今日主动沟通额度已用完：停止自动打招呼，等平台权益恢复后再试；不要自动重发本次招呼",
+	},
+	"LOCAL_GREET_LIMIT": {
+		"message": "已达到本地每日打招呼上限",
+		"recoverable": True,
+		# 本地配置的日历日上限：请求尚未发出，可按本地日等待或调整配置。
+		"recovery_action": "明日再试（按本地日历日），或提高配置 daily_greet_limit（如 boss config set daily_greet_limit 20；0 表示不限制）",
 	},
 	"INTERNAL_ERROR": {
 		"message": "CLI 内部错误，或平台返回了未预期的数据结构",

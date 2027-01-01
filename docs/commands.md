@@ -113,19 +113,23 @@ pbpaste | boss login --curl-file -
 
 | 命令 | 说明 |
 |------|------|
-| `boss search <query>` | 搜索职位（支持 `--url` 网页筛选、逗号多选、`--welfare` 筛选、`--active` HR 活跃度筛选、`--sort score` 本地排序、`--preset` 预设） |
+| `boss search <query>` | 搜索职位（支持 `--url` 网页筛选、逗号多选、`--welfare` 筛选、`--active` HR 活跃度筛选、`--exclude-company` 本地排除公司、`--sort score` 本地排序、`--preset` 预设） |
 | `boss recommend` | 获取个性化推荐职位 |
-| `boss detail <security_id>` | 职位详情（`--job-id` 走快速通道） |
+| `boss detail <security_id>` | 职位详情（`--job-id` 走快速通道；`--share-text` 附加纯文本分享卡） |
 | `boss show <#>` | 按编号查看上次搜索结果 |
 | `boss cities` | 44 个支持城市（含不限城市的「全国」） |
+
+`boss detail` 输出的 `data` 含 `company_info` 对象，固定三个字符串字段：`industry`（行业）、`scale`（规模）、`stage`（融资阶段），分别归一自平台 `brandComInfo` 的 `industryName` / `scaleName` / `stageName`。字段缺失、类型漂移或纯空白时为空串，三个键始终存在；浏览器 `job_card` 兜底通道也输出同一形状，卡片未携带公司字段时三键均为空串，复用该映射的 `show` 与向导详情同样输出 `company_info`。TTY 详情面板仅在字段非空时展示 `industry` / `scale` / `stage`。
+
+`boss detail --share-text` 在成功结果的 `data` 中附加 `share_text` 字符串：按固定中文标签逐行输出有效字段（职位、公司、薪资、地点、条件、技能、招聘人、工作地址、完整描述、职位链接），薪资为空或 `面议`、缺少可用 `job_id` 等字段整行省略；描述不截断并清洗终端控制字符，不输出 `security_id` / `lid` 等内部标识。默认关闭时输出与之前一致；TTY 下以独立的 `share text` 面板展示。MCP `boss_detail` 同步提供布尔参数 `share_text`。
 
 `recommend` 的 `pagination.has_more` 只在平台返回布尔 `hasMore` 时取 `true` 或 `false`；缺失或类型不明确时为 `null`，`has_more_source=unknown`，不会给出下一页执行提示。仅 `true` 提示翻页；`false` 与 `null` 不触发额外探测。兼容字段 `total` 仍是本次返回条数，`total_kind=returned_page_count`，不代表全量职位数。下一页命令保留本次的 `--with-score`，翻页后仍返回 `match_score`。
 
 `search` 与 `recommend` 同一口径：信封 `pagination.has_more` 只在平台返回布尔 `hasMore` 时是 `true` / `false`，缺失或类型不明确时为 `null`、`has_more_source=unknown`，并在 `hints.operator_actions` 说明不能仅凭本页条数判断是否还有结果。`pagination.page` 优先使用平台响应里的有效 `page`（管线扫描多页时取最后扫描页），否则回显并钳制请求页；信封、下一页命令、索引快照与向导 `candidate_search` 步骤同源（Issue #3118）。`total_kind=returned_page_count`。向导 `candidate_search` 步骤的内嵌分页结构相同。
 
-`search` 的下一页命令（信封 `hints.next_actions` 与终端 `more:` 提示是同一条）保留本次调用生效的全部条件：位置参数关键词、`--url`、城市 / 薪资 / 经验 / 学历 / 行业 / 规模 / 融资阶段 / 职位类型、`--with-score`、`--sort score`、`--no-cache`，只把 `--page` 换成 N+1（N 是上面的有效页码，而不是本次请求页）；`--preset` 展开成等价的显式筛选。所有值按 POSIX shell 规则转义，可直接复制执行。带 `--welfare` / `--active` 的搜索需要逐个查详情，分页语义不同，不提供下一页提示。
+`search` 的下一页命令（信封 `hints.next_actions` 与终端 `more:` 提示是同一条）保留本次调用生效的全部条件：位置参数关键词、`--url`、城市 / 薪资 / 经验 / 学历 / 行业 / 规模 / 融资阶段 / 职位类型、`--exclude-company`、`--with-score`、`--sort score`、`--no-cache`，只把 `--page` 换成 N+1（N 是上面的有效页码，而不是本次请求页）；`--preset` 展开成等价的显式筛选。所有值按 POSIX shell 规则转义，可直接复制执行。带 `--welfare` / `--active` 的搜索需要逐个查详情，分页语义不同，不提供下一页提示。
 
-`search` 与 `preset` 的全部后继命令（`detail` / `apply` / `greet`、翻页、`preset list` / `preset add` / `preset remove`）都保留本次调用的 `--data-dir` 与平台，并按 shell 参数转义，照抄即可在同一数据目录里执行。搜索缓存只保存结果与分页证据，不保存 `hints`：命中时按本次调用参数重建提示，缓存键不含 `--sort`，未排序的调用也不会拿到上一次 `--sort score` 的翻页命令。
+`search` 与 `preset` 的全部后继命令（`detail` / `apply` / `greet`、翻页、`preset list` / `preset add` / `preset remove`）都保留本次调用的 `--data-dir` 与平台，并按 shell 参数转义，照抄即可在同一数据目录里执行。搜索缓存只保存结果与分页证据，不保存 `hints`：命中时按本次调用参数重建提示，缓存键不含 `--sort`，未排序的调用也不会拿到上一次 `--sort score` 的翻页命令。带 `--exclude-company` 的调用跳过读取旧缓存，避免命中全量缓存而绕过本地过滤；写入仍保存未过滤的完整结果，之后的普通搜索可正常命中。
 
 `recommend`、`show`、`detail` 的后继操作与错误恢复指引也保留原 `--data-dir` 与平台。`search`（包括缓存命中）和 `recommend` 的终端表尾使用同一目录的 `show` 命令；详情页的投递、打招呼提示同样沿用该目录。路径中的空格、引号或 Rich 标签按字面保留，复制执行时仍指向同一登录态与索引。
 
@@ -138,18 +142,18 @@ pbpaste | boss login --curl-file -
 `crawl` 是用户显式触发的有界 Chrome 任务。默认安装不带采集依赖，首次使用需安装 `pip install "boss-agent-cli[crawl]"`（或 `uv tool install "boss-agent-cli[crawl]"`；源码仓库内为 `uv sync --extra crawl`）。`uv tool install` 每次按给定的依赖组重建工具环境，已经装过 `mcp` 时要一次列全：`uv tool install "boss-agent-cli[crawl,mcp]"`，信封里的恢复指引会按当前环境给出完整写法。未安装时 `crawl run` / `start` / `resume`、`agent crawl --query` 与向导采集步骤返回 `CRAWL_UNAVAILABLE`，不创建任务也不启动后台进程，`status` / `results` / `stop` / `shortlist` 不受影响。采集器只启动 `<data-dir>/crawl/chrome-profile` 这个独立 profile，不接管日常 Chrome。请求数、详情数、墙钟时间和重试由固定预算控制，每一步持久化 checkpoint，并可用 `stop` 停止。
 
 ```powershell
-boss crawl configure --max-requests 20 --max-details 50 --max-seconds 600 --max-retries 1
+boss crawl configure --max-requests 20 --max-details 50 --max-seconds 600 --max-retries 1 --saturation-pages 3
 boss crawl run "AI" --city 杭州 --pages 3 --with-detail `
   --hook-profile screenshot-full --hook-dir E:\boss-agent-cli-local-hooks\AntiDebug_Breaker
 boss crawl resume <run_id>
 boss crawl stop <run_id>
 ```
 
-配置值在开始运行时按类型与范围校验：`max_requests` / `max_details` / `max_seconds` 必须 ≥ 1，`max_retries` 可以设为 `0` 表示不重试，`cdp_port` 必须在 1-65535 之间，`chrome_path` 必须是字符串或 `null`。显式空 `--chrome-path`（`crawl configure` 与 `crawl run`）在写盘或创建任务之前返回 `INVALID_PARAM`，不会被当成当前目录。`config set crawl` 在写入时即按同一组规则校验并拒绝非法值（不落盘）；手工编辑写入的错误类型 / 越界值由 `crawl run` / `start` 返回 `INVALID_PARAM`，`boss wizard` 的采集动作返回 `CONFIG_INVALID`（修正后可重新执行）并指出配置项，不会悄悄套用默认值或落到 `INTERNAL_ERROR`。向导的采集动作只接受 `hook_profile=none`（自定义 Hook 需显式运行 `boss crawl run --hook-profile screenshot-full --hook-dir`），`pages` 输入（含恢复）要求 ≥ 1 的整数，非法值返回 `INVALID_PARAM`。
+配置值在开始运行时按类型与范围校验：`max_requests` / `max_details` / `max_seconds` / `saturation_pages` 必须 ≥ 1，`saturation_pages` 默认 `3`；`max_retries` 可以设为 `0` 表示不重试，`cdp_port` 必须在 1-65535 之间，`chrome_path` 必须是字符串或 `null`。在连续 `saturation_pages` 个列表页没有成功持久化任何新职位时，采集会触发饱和保护，保存可恢复断点并停止；这不是平台明确结束，不会把 `list_finished` 或任务状态标成 `completed`。成功执行 `crawl resume <run_id>` 后会清除饱和原因并将连续无新增计数归零。显式空 `--chrome-path`（`crawl configure` 与 `crawl run`）在写盘或创建任务之前返回 `INVALID_PARAM`，不会被当成当前目录。`config set crawl` 在写入时即按同一组规则校验并拒绝非法值（不落盘）；手工编辑写入的错误类型 / 越界值由 `crawl run` / `start` 返回 `INVALID_PARAM`，`boss wizard` 的采集动作返回 `CONFIG_INVALID`（修正后可重新执行）并指出配置项，不会悄悄套用默认值或落到 `INTERNAL_ERROR`。向导的采集动作只接受 `hook_profile=none`（自定义 Hook 需显式运行 `boss crawl run --hook-profile screenshot-full --hook-dir`），`pages` 输入（含恢复）要求 ≥ 1 的整数，非法值返回 `INVALID_PARAM`。
 
 | 命令 | 说明 |
 |------|------|
-| `boss crawl configure [--chrome-path PATH] [--port N] [--max-* N]` | 设置 crawl 专用 Chrome 和请求、详情、墙钟、重试预算；profile 固定为 `<data-dir>/crawl/chrome-profile` |
+| `boss crawl configure [--chrome-path PATH] [--port N] [--max-* N] [--saturation-pages N]` | 设置 crawl 专用 Chrome、请求/详情/墙钟/重试预算和连续无新增页数上限（默认 3）；profile 固定为 `<data-dir>/crawl/chrome-profile` |
 | `boss crawl run <query> --city <城市或代码> [--pages N] [--with-detail]` | 串行采集；`--pages` 默认 `5` 且必须为正数；`--with-detail` 串行补全职位详情 |
 | `boss crawl start <query> --city <城市或代码> [...]` | 创建后台任务并立即返回 `run_id`；供本地任务调度使用 |
 | `boss crawl status <run_id>` / `boss crawl results <run_id>` | 仅读取 SQLite 中的页游标、风险状态、详情进度和已持久化职位；不打开浏览器。`status` 探测执行锁并回报 `executor_active`，`running` 无执行器时标记 `running_stale`、`queued` 超出交接窗口时标记 `queue_overdue`，queued / running 的任务同时回报待处理的 `stop_requested`；执行器已退出而停止请求未被消费时，下一步建议 `crawl stop` 按断点结算，而不是会先清除标记的 `crawl resume --background`；向导与 MCP 的 `crawl_status` 步骤同口径 |
@@ -181,7 +185,7 @@ MCP 的 `boss_crawl_shortlist.selectors` 与 `boss_wizard.requested_steps` 若�
 
 详情接口重试耗尽仍失败的条目（如平台对已下架 / 无权限职位返回空 `jobCard`）保留待补状态并记为 `detail-error`，本轮继续翻页与导出，不会因单个职位卡死采集；同一轮内不重复重试同一条目，后续 `crawl resume` 会再次尝试，`crawl status` 的 `details_pending` 仍如实反映缺口。
 
-每页完成后更新 `<data-dir>/crawl/runs/<run_id>/jobs.json`、`jobs.csv` 和带筛选/冻结首行的 `jobs.xlsx`。XLSX 保留完整值但所有数据行固定为单行和统一行高，长内容仅在表格中截断显示。JSON/CSV/XLSX 不包含 `security_id`、职位 ID、selector、招聘者姓名或职位；`crawl results` 同样不暴露平台标识与招聘者信息，但会返回供本地导入使用的 selector。真实平台标识保留在受限本地 SQLite 状态，`boss clean --privacy` 会删除 crawl 运行、预算和导出。风险码 `31` / `32` / `35` / `36` / `37`、code `38` 的身份资料流程、安全页、职位列表容器异常、预算耗尽或 stop 请求都会保存断点并停止；code `38` 不等同于验证码。stdout 始终只输出 JSON 信封和恢复命令。
+每页完成后更新 `<data-dir>/crawl/runs/<run_id>/jobs.json`、`jobs.csv` 和带筛选/冻结首行的 `jobs.xlsx`。XLSX 保留完整值但所有数据行固定为单行和统一行高，长内容仅在表格中截断显示。JSON/CSV/XLSX 不包含 `security_id`、职位 ID、selector、招聘者姓名或职位；`crawl results` 同样不暴露平台标识与招聘者信息，但会返回供本地导入使用的 selector。真实平台标识保留在受限本地 SQLite 状态，`boss clean --privacy` 会删除 crawl 运行、预算和导出以及 `ai/api_key.enc`。风险码 `31` / `32` / `35` / `36` / `37`、code `38` 的身份资料流程、安全页、职位列表容器异常、预算耗尽或 stop 请求都会保存断点并停止；code `38` 不等同于验证码。stdout 始终只输出 JSON 信封和恢复命令。
 
 恢复到第 2 页或更深的断点时，采集会在打开浏览器前比较到达该页所需的最低请求数与任务的剩余预算。如果预算不足，返回 `budget_stopped` 并记录目标页和请求数。可用 `crawl results <run_id>` 读取已有数据。实际发送的导航和翻页请求仍逐次计入预算。
 
@@ -189,14 +193,22 @@ MCP 的 `boss_crawl_shortlist.selectors` 与 `boss_wizard.requested_steps` 若�
 
 | 命令 | 说明 |
 |------|------|
-| `boss greet <sid> <jid>` | 向指定招聘者打招呼；重复记录返回 `ALREADY_GREETED`；请求派发前失败（未登录、代理配置非法、首页导航失败、浏览器内核缺失）会释放本地预约，修复后可重试 |
-| `boss batch-greet <query>` | 搜索后按显式 `--count` 批量打招呼，支持 `--dry-run`；命中 `ACCOUNT_RISK` / `ENVIRONMENT_RISK` 立即停批并返回 `ok:false`，已成功项随 `error.details.greeted` 带回；单条招呼结果未确认（`ACTION_UNCONFIRMED`，请求已发出但响应中断）同样立即停批，返回 `ok:false` 且 `error.details` 带 `outcome_unknown: true` / `replay_safe: false`，不自动重发 |
+| `boss greet <sid> <jid>` | 向指定招聘者打招呼；重复记录返回 `ALREADY_GREETED`；受本地配置 `daily_greet_limit` 每日上限约束（默认 `0` 不限制），达到上限时在发起平台请求前返回 `LOCAL_GREET_LIMIT`（`error.details` 含 `limit` / `used` / `outcome_unknown: false` / `request_sent: false`）；请求派发前失败（未登录、代理配置非法、首页导航失败、浏览器内核缺失）会释放本地预约，修复后可重试 |
+| `boss batch-greet <query>` | 搜索后按显式 `--count` 批量打招呼，支持 `--dry-run`、`--message <文本>` 自定义招呼语、`--exclude-keyword` 本地排除标题关键词与 `--skip-direct-post` 跳过 ATS 直投岗位；受 `daily_greet_limit` 约束：开始前已达上限时不发任何请求并返回 `LOCAL_GREET_LIMIT`，剩余额度不足时只发送额度内候选，超出候选记入 `skipped` 并注明本地每日上限；`--dry-run` 不受上限限制且不计数；命中 `ACCOUNT_RISK` / `ENVIRONMENT_RISK` 立即停批并返回 `ok:false`，已成功项随 `error.details.greeted` 带回；单条招呼结果未确认（`ACTION_UNCONFIRMED`，请求已发出但响应中断）同样立即停批，返回 `ok:false` 且 `error.details` 带 `outcome_unknown: true` / `replay_safe: false`，不自动重发 |
 | `boss apply <sid> <jid>` | 发起投递或立即沟通；重复记录返回 `ALREADY_APPLIED`；派发前失败与 `greet` 同样释放预约 |
 | `boss exchange <uid-or-sid>` | 请求交换手机号或微信；优先使用 `boss chat` 输出的稳定 `uid` |
 
-`batch-greet --dry-run` 的执行提示保留本次数据目录以及显式给出的 `--browser-source` / `--cdp-url` / `--delay`，只去掉 `--dry-run`；照提示执行时使用的登录态、去重缓存、浏览器通道与节流区间与预览一致。
+`batch-greet --dry-run` 的执行提示保留本次数据目录以及显式给出的 `--browser-source` / `--cdp-url` / `--delay`、`--message`、`--exclude-keyword`、`--skip-direct-post`，只去掉 `--dry-run`；照提示执行时使用的登录态、去重缓存、浏览器通道与节流区间与预览一致。自定义消息等自由文本按 shell 参数转义，复制即可重放。结果中的 `skipped`（以及 `skipped_count`）列出未进入发送环节的岗位与 `reason`（本地筛选命中、ATS 直投、已在本地招呼记录中、超出本地每日上限或标识无效），`--dry-run` 同样可见，且被跳过的岗位不会写入招呼记录。
 
-`greet --message` 与 `batch-greet` 的 `--city` / `--salary` / `--experience` / `--education` 显式传空串或纯空白时按 `INVALID_PARAM` 拒绝，提示不发起任何平台调用；省略选项仍分别使用默认招呼语与不筛选。这避免变量未展开时静默发出默认正文，或在无限定范围的搜索结果上批量招呼（Issue #2602 / #2603）。
+本地每日打招呼上限按本地时区当天 00:00 至当前时间统计本地招呼记录中的已成功招呼数，`daily_greet_limit` 为 `0` 表示不限制。达到上限时 `greet` 与 `batch-greet` 都不会发出平台请求（`batch-greet` 在搜索前拒绝），返回可恢复错误码 `LOCAL_GREET_LIMIT`，错误详情带 `limit`、`used`、`outcome_unknown: false` 与 `request_sent: false`，恢复指引提示按本地日历日明日再试或提高 `daily_greet_limit`。`batch-greet` 在剩余额度小于选中数量时只对额度内候选发送，超出部分进入 `skipped`（`reason` 说明本地每日上限），`skipped_count` 与实际跳过条数一致。`--dry-run` 不实际发送、不受本地上限限制，也不计入当日招呼数。向导的 `greet` goal（`candidate_greet` 动作）复用同一本地上限：达到上限时不会构造平台或发出请求，workflow 以可恢复错误 `LOCAL_GREET_LIMIT` 保存失败检查点（不自动重试、不写招呼记录）。
+
+`batch-greet` 的投递前本地筛选不会发送给平台：`--exclude-keyword` 支持逗号分隔多个关键词，对职位标题做大小写不敏感子串匹配（如 `--exclude-keyword 外包,驻场`）；`--skip-direct-post` 仅在平台原始字段 `atsDirectPost` 严格为布尔 `true` 时跳过，缺失、`false`、字符串 `"true"` 或 `1` 都不会误杀。两者都在本地预过滤、预约与 `--count` 截断之前生效。例如：
+
+```bash
+boss batch-greet "Python 后端" --city 北京 --exclude-keyword 外包,驻场 --skip-direct-post --message "您好，我对该岗位很感兴趣" --dry-run
+```
+
+`greet --message` 与 `batch-greet` 的 `--message` / `--city` / `--salary` / `--experience` / `--education` / `--exclude-keyword` 显式传空串或纯空白时按 `INVALID_PARAM` 拒绝，提示不发起任何平台调用；`--exclude-keyword` 只有分隔符或含无法按 UTF-8 编码的字符、`--message` 含无法按 UTF-8 编码的字符同样在入口拒绝。省略选项仍分别使用默认招呼语与不筛选。这避免变量未展开时静默发出默认正文，或在无限定范围的搜索结果上批量招呼（Issue #2602 / #2603）。
 
 `apply` / `greet` / `batch-greet` 的后继命令保留原 `--data-dir` 与平台：投递成功或被重复记录拦截后查看投递记录、跟进会话，以及招呼后的搜索、推荐、会话提示，均使用同一目录。空编号的搜索恢复指引和重复操作的 `error.recovery_action` 同样携带目录。批量招呼已发送但记账失败时，只提示在原目录核对会话，不自动重发；目录里的空格、引号与 Rich 标签按 shell 参数转义并按字面显示。
 
@@ -288,7 +300,7 @@ boss hr collect --geek-id <encryptGeekId> --security-id <securityId> --yes
 
 `hr` 组自身会设置 recruiter 角色，照抄提示无需再补 `--role`，也不会读取默认目录中另一套账号状态；当前平台不支持招聘者模式时，恢复命令固定 `--platform zhipin` 并保留原目录。
 
-`boss hr resume` 默认返回结构化简历；`data.basic.gender` 仅转换已识别的整数编码，字段缺失、`null` 或未知值保留为空字符串，不推断候选人的性别。加 `--raw` 可读取原始响应。查看路径同时传 `--friend-id` 却漏了 `--exchange` 时仍按查看成功返回，但 `hints` 会说明该参数本次未使用，并给出 `hr resume --friend-id <friend_id> --exchange` 后继命令。 查看与 `--exchange` 都按写语义处理：`boss_view_geek` 端点声明 `effect: unknown` / `replay_safe: false`，平台返回未识别错误（`error.code=UNKNOWN`）时不归一成可重试的 `NETWORK_ERROR`，而是按「先核对、勿自动重试」返回；MCP 的 `boss_hr_resume` 同样不在静态只读白名单，超时 / 取消返回 `outcome_unknown=true` 并提示重复查看会再次消耗查看额度（Issue #3443，与向导按写动作派发同口径）。平台在响应体内回传 5xx（如 `{"code": 500}`）时同样按结果未知返回 `ACTION_UNCONFIRMED`（`recoverable=false`、`details.replay_safe=false`），不再给出「重试」；写前的 `friend_detail` / 沟通列表读取失败则相反，按只读契约保持可重试，并明确「未发送」（Issue #3446）。
+`boss hr resume` 默认返回结构化简历；`data.basic.gender` 仅转换已识别的整数编码，字段缺失、`null` 或未知值保留为空字符串，不推断候选人的性别。加 `--raw` 可读取原始响应。查看路径同时传 `--friend-id` 却漏了 `--exchange` 时仍按查看成功返回，但 `hints` 会说明该参数本次未使用，并给出 `hr resume --friend-id <friend_id> --exchange` 后继命令。 查看与 `--exchange` 都按写语义处理：`boss_view_geek` 端点声明 `effect: unknown` / `replay_safe: false`，平台返回未识别错误（`error.code=UNKNOWN`）时不归一成可重试的 `NETWORK_ERROR`，而是按「先核对、勿自动重试」返回；MCP 的 `boss_hr_resume` 同样不在静态只读白名单，超时 / 取消返回 `outcome_unknown=true` 并提示重复查看会再次消耗查看额度（Issue #3443，与向导按写动作派发同口径）。平台在响应体内回传 5xx（如 `{"code": 500}`）时同样按结果未知返回 `ACTION_UNCONFIRMED`（`recoverable=false`、`details.replay_safe=false`），不再给出「重试」；写前的 `friend_detail` / 沟通列表读取失败则相反，按只读契约保持可重试，并明确「未发送」（Issue #3446）。招聘者回复在调用 `sendText()` 前发现会话切换、编辑器加载等前置条件失败时返回 `MESSAGE_NOT_SENT`，携带 `send_attempted: false`、`request_sent: false`、`outcome_unknown: false`、`replay_safe: true`，页面恢复后可以安全重试；调用 `sendText()` 后仍按 `ACTION_UNCONFIRMED` 处理。
 
 先在同一组候选人参数和话术后加 `--dry-run` 预览；操作者明确批准该候选人和话术后，才改为 `--yes` 发送。MCP 的 `yes` 默认不传，Agent 不得自行确认；预览本身不构成人工批准。
 
@@ -316,6 +328,8 @@ boss hr location 10001 --yes
 普通停止的向导如果绑定内部采集，`wizard --stop` 与后续 `wizard --status` 的 `hints.next_actions` 只提供同一数据目录下的 `crawl status` 和 `wizard --status`。先核对子任务与断点；若需要继续，由操作者在确认风险已解除后明确恢复。恢复会清除子任务的停止标记，Agent 不应自动执行。MCP 的 `boss_wizard` 使用同一契约；已记录的平台风控仍优先给出 `boss doctor` 和人工处理指引。
 
 `boss agent stop --reason <原因>` 保存独立的停止标志，运行中的旧状态快照不能覆盖它。招聘者自动化在动作边界重新读取停止状态，每个已确认动作及时保存防重结果；风险、正常超时或中断时保存已取得的 checkpoint。平台请求已提交但没有确认结果时，先在官方页面核对，禁止自动重发。写动作派发前先落盘 `executing` 标记：请求发出后中断（Ctrl+C、进程被杀、页面风控）时该行保持 `executing`，下一轮按结果未知转成 `verification-required` 并打开熔断。停止判定同时读取 `automation/state.json` 的 `autonomy.circuit_breaker`：即使 `stop.json` 被手工移除，只要磁盘快照仍熔断，所有招聘写入口（`hr location`、`hr request-resume`、`hr reply`、`hr greet`、`hr accept-resume`、`hr resume` 的查看简历与 `--exchange`、`hr jobs online|offline`，以及 wizard / MCP 的同名写动作）都在派发前返回 `CIRCUIT_BREAKER_OPEN`；`--dry-run` 预览同样拦下（与 `hr location` 一致）。状态损坏同样按熔断处理（Issue #2612）。被熔断拦住的写命令只把只读的 `agent stats` 列入机器下一步，会关闭熔断的 `agent run --resume` 只作为 `operator_actions` 的人工指引（与预算熔断分支同口径，Issue #1520）。自动化的页面写动作返回 `ACTION_UNCONFIRMED` 时，本轮事件记为 `PLATFORM_VERIFICATION_REQUIRED` 并打开熔断，对应待执行项标记为 `verification-required` 退出 `pending` 队列；`--resume` 不会把它变回待执行，避免重发可能已生效的动作。
+
+`boss --role recruiter agent stats` 的 `today_executed` 按本地日历日统计：把 `action-log.jsonl` 中带时区的 ISO 时间戳换算到本地时区后与本地今日比较；历史无时区时间戳按其墙上日期视为本地日期，无法解析或非字符串的时间戳不计入。其余 `events` / `auto_executed` / `dry_run` 等计数口径不变。
 
 直接扫描路径（没有待执行队列行）同样在派发前把 `automation/state.json` 会话里的 `inflight_action`（动作、消息 hash、时间、会话 ref）落盘；发送成功后与 `questionnaire_sent_at` / `follow_up_sent_at` / `exchange_contact_at` 一起原子清除。发送后进程被杀或 checkpoint 撞控制锁时标记保留，下一轮不再凭 transcript 重新决策，直接转 `verification-required`、打开熔断并给出核对指引；只有确定请求未发出的异常（聊天页 / CDP 不可达、`request_sent=false` 的预算停止）才释放标记。暂停自动化周期并在官方聊天页核对结果。确认已发出时，先在 `automation/state.json` 写入该会话对应的 ISO 格式阶段时间（`questionnaire_sent_at` / `follow_up_sent_at` / `exchange_contact_at`）。如果 `automation/pending-actions.jsonl` 有对应队列行，再把它标记为 `executed`。确认未发出时，如果有对应队列行，把它恢复为 `pending`。完成上述更新后，删除该会话的 `inflight_action` 标记。只要还有 `verification-required` 队列行，自动化就会跳过该会话的扫描和队列写入（Issue #2452）。
 
@@ -360,14 +374,16 @@ boss hr download-resume <friend_id> --message-id <attachment_mid> --output ./res
 | `boss ai local configure --runtime ollama --model qwen3:14b` | 配置本地 Ollama OpenAI 兼容服务 |
 | `boss ai local pull --model qwen3:14b --confirm-download` | 显式下载本地模型权重 |
 | `boss ai local smoke` | 调用本地模型做一次健康检查 |
-| `boss ai analyze-jd` | 分析岗位要求 |
+| `boss ai analyze-jd [JD_TEXT] --resume <name> [--job-id <job_id>]` | 分析岗位要求（JD 文本或缓存中的职位描述二选一） |
 | `boss ai polish` | 润色简历 |
 | `boss ai optimize` | 针对目标岗位优化 |
 | `boss ai suggest` | 求职建议 |
 | `boss ai reply` | 生成招聘者消息回复草稿 |
 | `boss ai interview-prep` | 基于 JD 生成模拟面试题 |
 | `boss ai chat-coach` | 基于聊天记录给沟通建议 |
-| `boss ai cover-letter` | 基于本地简历与目标岗位起草求职信/自我介绍（仅草稿，不发送） |
+| `boss ai cover-letter` | 基于本地简历与目标岗位起草求职信/自我介绍（仅草稿，不发送）；`--review-rounds` 0=单次生成（默认），1-3=最多评审-修订轮数（硬上限 3） |
+
+`boss ai cover-letter --review-rounds N`（0-3，默认 0）：0 只调用一次模型、输出与旧版一致；1-3 在草稿生成后逐轮评审并按需修订，提前满足或达到上限即停止，最终输出追加 `review_rounds_used`、`review_rating` 与 `review_history`。
 
 > 支持 Claude 4.7 / GPT-5 / DeepSeek-V3 / Qwen3 等最新模型，详见 [推荐模型与入口](integrations/ai-models.md)。
 
@@ -388,14 +404,18 @@ AI 配置项（`boss ai config` 查看与设置）：
 
 AI 命令同样读取 `--data-dir` 中的 AI 配置、`resumes/`、候选池与详情缓存，因此整个 `ai` 命令族的后继与恢复提示都显式携带该目录：`ai config` / `ai local status|configure|pull|import|smoke` 的 `hints.next_actions` 与终端 `next_steps`，`ai analyze-jd` / `polish` / `optimize` / `suggest` / `fit` / `reply` / `interview-prep` / `chat-coach` / `suggest-keywords` / `resume-optimize` / `cover-letter` 的后继命令，以及 AI 未配置、API 报错、缺 JD、`CACHE_MISS`、候选池为空、下载未确认时的 `recovery_action` 都指回同一份配置与简历。照抄提示时不会把新密钥写进默认目录，也不会读取或写入另一个账号的候选池缓存。
 
+`boss ai analyze-jd --resume <name>` 的 `JD_TEXT` 与 `--job-id` 必须且只能提供一个：`JD_TEXT` 支持 `@文件路径`（缓存内容按原文使用，不展开 `@file`）；`--job-id` 从 `--data-dir` 的职位详情缓存读取 JD，未缓存时返回 `CACHE_MISS`，恢复动作给出 `detail <security_id> --job-id <job_id>` 拉取缓存后重试。两者同时提供或都未提供均返回 `INVALID_PARAM`。
+
 ## 系统管理
 
 | 命令 | 说明 |
 |------|------|
 | `boss config list/set/reset` | 配置管理 |
 | `boss clean` | 清理缓存；`--all` 清理全部缓存并删除防重记录（含未过期搜索缓存、打招呼/投递记录、招聘者打招呼记录、职位描述缓存和工作地点发送记录），之后可能重复招呼或发送，不能用于只清理单个预约；`--risk-lock` 在用户确认官方目标业务页恢复后显式清除本地风险锁，`--dry-run` 不解除锁，不宣称平台解封；`--pending-claims <reference>` 按释放失败信封中的标识清除本次 greet/apply 预约；`--pending-recruiter-greet <geek_id> <job_id>` 按招聘者招呼信封中的标识清除该候选人的 pending 预约；`--pending-recruiter-location <friend_id>` 按招聘者工作地点信封中的会话标识清除 pending 预约；三个 `--pending-*` 选项只处理指定预约，不连带清理默认缓存或历史文件，且须单独执行，不能与 `--all` / `--privacy` / `--risk-lock` / 显式 `--days` 同时使用 |
-| `boss stats` | 投递转化漏斗统计（greeted/applied/shortlist） |
+| `boss stats` | 投递转化漏斗统计（累计 / 窗口 / 本地日历日今日计数：greeted、applied、shortlist、watch_hits） |
 | `boss export <query>` | 导出结果（CSV/JSON/HTML，支持 `--url` 网页筛选；`--welfare` / `--active` 与 `search` 同口径，逐个查详情后过滤） |
+
+`boss stats` 的 `data` 包含 `funnel`（累计）、`window`（最近 `--days` 天滚动窗口）、`today`（本地时区当日 00:00 至今）与 `conversion`；`today` 与 `window` 键集一致（`greeted` / `applied` / `shortlist` / `watch_hits`），按本地日历日划分，不受 UTC 日期或固定 86400 秒偏移影响。缓存尚未建立时 `today` 仍返回全 0，并保留 `note`；TTY 与 HTML 报表同步展示今日计数。
 
 `clean --dry-run` 返回的执行提示会去掉 `--dry-run`，保留本次 `--data-dir` 与清理范围：普通清理保留 `--all` / `--privacy` / `--days`，定向清理只保留对应的 `--pending-*` 标识，不附加 `--days`。路径会正确转义，照提示执行时仍操作预演的数据目录与清理范围。清理后的登录、自检提示也沿用该目录。带 `--risk-lock` 的预演只在 `hints.operator_actions` 提供保留范围的人工执行命令。
 
@@ -439,6 +459,7 @@ boss --platform zhipin config set platform zhipin
 | `request_max_per_minute` | `20` | 共享滑动 60 秒窗口内的主动操作上限，必须为正整数 |
 | `request_wait_timeout` | `120.0` | 每次申请执行锁、节流、预算和冷却的总等待上限（秒）；workflow 截止时间更早时优先停止。实际生效值不低于「`request_delay` 上限 + 15 秒」，显式调小也不会让刻意节流必然超时 |
 | `request_budget_dir` | `null` | 默认使用当前 `data_dir`；绝对路径可将多个数据目录显式加入同一预算组 |
+| `daily_greet_limit` | `0` | 本地每日打招呼上限；`0` 表示不限制，必须为非负整数。按本地时区日历日统计已成功招呼数，达到上限时 `greet` / `batch-greet` 返回 `LOCAL_GREET_LIMIT`，向导 `greet` goal 在发送前失败并保存检查点 |
 
 如多个本地任务需要共用一组限制，可先配置组目录，再将成员指向它：
 
@@ -454,7 +475,7 @@ HTTP `429` 或业务 code `9` 会保存共享冷却，支持 `Retry-After` 的�
 
 计量覆盖接入预算的 HTTP dispatch、浏览器 fetch / 首页导航 / 招聘者前端动作、附件下载，以及 crawl 的导航、分页动作、页面 fetch 和 CDP fallback；不同尝试分别计数。这是主动操作预算：一个页面动作可能产生多条网站请求，浏览器自主资源、轮询、自动重定向和认证启动内部请求未逐包计量，也不会按公网 IP 自动发现或合并其他进程。该机制限制本地负载，不保证平台接受访问，也不解除平台封禁。
 
-`--delay`、`request_delay` 和 `batch_greet_delay` 必须是有限数值且满足 `0 <= 下限 <= 上限`；非法预算配置返回 `INVALID_PARAM`，不会写入配置文件。`config set` 对 `request_delay` / `batch_greet_delay` 同时接受逗号写法（`boss config set request_delay 60,120`）与数组写法（`boss config set request_delay "[60, 120]"`，即 `config get` / `config list` 展示的形式），读到的值可以原样写回。已有非法配置仍可通过 `config set/reset` 修复。显式 `--delay ""` / `--cdp-url ""` 同样按参数错误拒绝，不会回落到配置文件；只有省略选项时才使用已保存的值。
+`--delay`、`request_delay` 和 `batch_greet_delay` 必须是有限数值且满足 `0 <= 下限 <= 上限`；`daily_greet_limit` 必须是非负整数（拒绝负数、布尔值、小数或字符串）；非法配置返回 `INVALID_PARAM`，不会写入配置文件。`config set` 对 `request_delay` / `batch_greet_delay` 同时接受逗号写法（`boss config set request_delay 60,120`）与数组写法（`boss config set request_delay "[60, 120]"`，即 `config get` / `config list` 展示的形式），读到的值可以原样写回。已有非法配置仍可通过 `config set/reset` 修复。显式 `--delay ""` / `--cdp-url ""` 同样按参数错误拒绝，不会回落到配置文件；只有省略选项时才使用已保存的值。
 
 ## 搜索筛选参数详解
 
@@ -469,12 +490,15 @@ boss search "golang" \
   --stage 已上市 \          # 融资阶段
   --welfare "双休,五险一金" \ # 福利筛选（AND 逻辑）
   --active 3d \             # HR 活跃度下限（也认 3day、3日）
+  --exclude-company "外包,人才派遣" \ # 本地排除公司名包含关键词的职位
   --sort score              # 按本地 match_score 降序
 ```
 
 `--salary` 使用平台薪资档位（如 `10-20K`、`20-50K`）。本地预筛与匹配评分解析职位薪资和期望区间时，`10k-20k`、`10K-20K` 等双侧带 K 的写法会按完整区间解析，也支持日薪 `200-300元/天`、`￥150-200/天`、`150元/天`、`日薪150-200` 等格式；日薪按每月 22 个工作日折算为月薪 K（日薪元 × 22 / 1000），例如 `200-300元/天` 折算为 `4.4-6.6K`。
 
 `--experience` 支持逗号分隔多选，并识别常见别名：`应届生`、`应届毕业生`、`在校/应届` 与 `应届` 等价；`1年以下` 同 `1年以内`；`不限` 同 `经验不限`。`在校生` 解析为平台码 `108`（与平台筛选一致），本地经验阈值比较时按应届档位处理。未知标签仍返回参数错误并提示可选值。
+
+`--exclude-company` 是本地结果过滤，不会拼进平台搜索请求：支持英文逗号、中文逗号或顿号分隔多个公司名，拆分后去除首尾空白、忽略空项并按不区分大小写去重。只检查结果的 `company` 字段（必须为字符串；缺失、`null` 或非字符串不匹配也不报错），使用 Unicode casefold 做子串匹配，任一排除词命中即剔除，不做拼音或别名匹配。过滤在排序、写索引快照、通知与分页计数之前完成，`pagination.total`、终端表格和索引快照都只包含过滤后的结果。显式传入选项但没有非空公司名（如空串、纯空白或只有分隔符）返回 `INVALID_PARAM`；不传该选项时行为与缓存键保持原样。
 
 也可以先在 BOSS 直聘网页上手动选好筛选条件，再复制搜索页 URL 给 CLI：
 
@@ -504,7 +528,9 @@ boss export --url 'https://www.zhipin.com/web/geek/jobs?query=Golang&city=101280
 
 在线 / 刚刚活跃 > 今日活跃 > 3日内活跃 > 本周活跃 > 2周内活跃 > 本月活跃 > 近半年活跃 > 半年前活跃
 
-1. HR 在线（列表 `bossOnline` 为 `true` / `1`）直接满足任何档位；列表带 `activeTimeDesc` 时直接按文案判断，都不查详情
+除上面的固定文案外，平台返回的数值型相对时间文案也会折算成距今天数后套用同一档位：`N分钟前` / `N小时前`（可带 `活跃` 后缀）归为「刚刚活跃」；`N天前` / `N日内`（以及 `N周前` / `N周内` 按 N×7 天、`N个月前` / `N个月内` 按 N×30 天、`N年前` 按 N×365 天，均可带 `活跃` 后缀）按天数落档：0 天=今日活跃、1–3 天=3日内活跃、4–7 天=本周活跃、8–14 天=2周内活跃、15–30 天=本月活跃、31–180 天=近半年活跃、180 天以上=半年前活跃。另外也认 `昨天活跃` / `昨日活跃`（1 天）、`前天活跃`（2 天）、`上个月活跃` / `上月活跃`（30 天），以及 `现在活跃` / `当前活跃`（归「刚刚活跃」）。无法识别的文案仍按第 5 条排除。
+
+1. HR 在线（列表 `bossOnline` 为 `true` / `1`）直接满足任何档位；列表带 `activeTimeDesc` 时直接按文案判断（含上述数值型文案），都不查详情
 2. **`online` 只看列表**：不查详情、只翻 1 页，请求量和普通搜索一样，**低风险场景推荐用它**
 3. 其余档位遇到列表看不出的离线职位，需要**逐个**查职位详情（串行，每次间隔 5–10 秒；CDP 模式只走浏览器通道），明显更慢、触发平台风控的风险也更高。实测 BOSS 列表通常不带 `activeTimeDesc`，所以离线职位基本都要查详情；和 `--welfare` 同时用时一次详情请求同时判断两项
 4. 翻页更克制：先看 1 页，结果不足 10 条且本页还有职位查过详情才继续，最多 3 页（和 `--welfare` 同用时沿用福利筛选的 5 页）；不读写搜索缓存。实际查了多少个详情写在 `hints.active_filter.detail_lookups`

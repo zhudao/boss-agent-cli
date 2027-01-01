@@ -1,7 +1,7 @@
 """Recruiter-side API client.
 
 Dual-channel like BossClient: httpx for low-risk reads, browser for high-risk writes.
-Endpoints sourced from newboss/boss-cli project (confirmed via reverse engineering).
+Endpoint paths are maintained in recruiter.yaml as local recruiter endpoint specifications.
 """
 
 import atexit
@@ -477,15 +477,23 @@ def _readable_geek_detail(info: Any) -> bool:
 _SEND_MESSAGE_ACTION_JS = """
 const escaped = escapeHtml(args.content);
 if (editor.conversationLoading$) {
-	return {ok: false, error: 'editor is disabled or conversation is loading', log};
+	return {ok: false, send_attempted: false, error: 'editor is disabled or conversation is loading', log};
 }
 if (editor.conversation$ && editor.conversation$.friendId !== args.targetFriendId) {
 	log.push('conversation switched away before draft write');
-	return {ok: false, error: 'conversation switched away from target before send', log};
+	return {ok: false, send_attempted: false, error: 'conversation switched away from target before send', log};
+}
+if (!editor.draft || !input || input.isConnected === false || typeof editor.handleKeyup !== 'function') {
+	return {ok: false, send_attempted: false, error: 'editor input is not ready', log};
 }
 editor.draft[editor.uniqueId] = args.content;
 input.innerHTML = escaped;
-try { editor.handleKeyup({ key: '', keyCode: 0, preventDefault: () => {}, stopPropagation: () => {} }); } catch (e) { log.push('handleKeyup threw'); }
+try {
+	editor.handleKeyup({ key: '', keyCode: 0, preventDefault: () => {}, stopPropagation: () => {} });
+} catch (e) {
+	log.push('handleKeyup threw');
+	return {ok: false, send_attempted: false, error: 'editor input is not ready', log};
+}
 // 页面在自己的 input 回调里异步清 disabled：固定等 150ms 在慢页面/慢机器上会
 // 误判为「编辑器不可用」并放弃发送。改为有上限的轮询，仍不强制清除 disabled；
 // 每一拍都复查会话是否仍指向目标候选人，切走或重新加载立即放弃，不把草稿/回调落到别人会话。
@@ -494,33 +502,36 @@ const readyDeadline = readyStartedAt + 3000;
 while (editor.disabled && Date.now() < readyDeadline) {
 	if (editor.conversation$ && editor.conversation$.friendId !== args.targetFriendId) {
 		log.push('conversation switched away while waiting for editor after ' + (Date.now() - readyStartedAt) + 'ms');
-		return {ok: false, error: 'conversation switched away from target before send', log};
+		return {ok: false, send_attempted: false, error: 'conversation switched away from target before send', log};
 	}
 	if (editor.conversationLoading$) {
 		log.push('conversation started loading while waiting for editor after ' + (Date.now() - readyStartedAt) + 'ms');
-		return {ok: false, error: 'editor is disabled or conversation is loading', log};
+		return {ok: false, send_attempted: false, error: 'editor is disabled or conversation is loading', log};
 	}
 	await sleep(50);
 }
 log.push('editor ready after ' + (Date.now() - readyStartedAt) + 'ms');
 if (editor.conversationLoading$) {
-	return {ok: false, error: 'editor is disabled or conversation is loading', log};
+	return {ok: false, send_attempted: false, error: 'editor is disabled or conversation is loading', log};
 }
 if (editor.conversation$ && editor.conversation$.friendId !== args.targetFriendId) {
-	return {ok: false, error: 'conversation switched away from target before send', log};
+	return {ok: false, send_attempted: false, error: 'conversation switched away from target before send', log};
 }
 if (editor.disabled) {
-	return {ok: false, error: 'editor is disabled or conversation is loading', log};
+	return {ok: false, send_attempted: false, error: 'editor is disabled or conversation is loading', log};
 }
 log.push('editbox html set, calling sendText');
 try {
-	const ret = editor.sendText();
+	const ret = await editor.sendText();
 	log.push('sendText returned ' + (ret === undefined ? 'undefined' : String(ret)));
+	if (ret && ret.ok === false) {
+		return {ok: false, send_attempted: true, error: 'sendText reported failure', log};
+	}
 } catch (e) {
-	return {ok: false, error: 'sendText threw', log};
+	return {ok: false, send_attempted: true, error: 'sendText threw', log};
 }
 await sleep(args.postSendUiWaitMs);
-return {ok: true, log};
+return {ok: true, send_attempted: true, log};
 """
 
 _EXCHANGE_ACTION_JS = """
@@ -782,7 +793,7 @@ class BossRecruiterClient(_BaseHttpClient):
 					__REQUIRE_SECURITY_ID__,
 					log,
 				);
-				if (!switched.ok) return switched;
+				if (!switched.ok) return __SWITCH_FAILURE__;
 				await sleep(args.settleMs);
 				const input = switched.input;
 				const editor = switched.editor;
@@ -790,9 +801,11 @@ class BossRecruiterClient(_BaseHttpClient):
 				__ACTION__
 			}
 		"""
+		switch_failure_js = "{...switched, send_attempted: false}" if action_js == _SEND_MESSAGE_ACTION_JS else "switched"
 		script = (
 			template.replace("__HELPERS__", _CHAT_FRONTEND_HELPERS_JS)
 			.replace("__REQUIRE_SECURITY_ID__", "true" if require_security_id else "false")
+			.replace("__SWITCH_FAILURE__", switch_failure_js)
 			.replace("__ACTION__", action_js)
 		)
 		args: dict[str, Any] = {
@@ -1080,7 +1093,7 @@ class BossRecruiterClient(_BaseHttpClient):
 			"ws_evidence": self._chat_ws_evidence(events or [], expected_bits),
 		}
 		if isinstance(result, dict):
-			for key in ("confirmed", "componentName", "confirmation_stop"):
+			for key in ("confirmed", "componentName", "confirmation_stop", "send_attempted"):
 				if key in result:
 					payload[key] = result[key]
 		if extra:
@@ -1139,6 +1152,10 @@ class BossRecruiterClient(_BaseHttpClient):
 				"availability_signals",
 				"history_self_message",
 				"confirmation_stop",
+				"send_attempted",
+				"request_sent",
+				"outcome_unknown",
+				"replay_safe",
 				"rate_limit",
 			)
 			if key in payload
@@ -1557,6 +1574,28 @@ class BossRecruiterClient(_BaseHttpClient):
 				result=result,
 				events=events,
 				expected_bits=[content],
+			)
+		# 前端在调用 sendText 前即可确定动作没有派发（例如会话切走或编辑器仍在加载）。
+		# 这与调用 sendText 后的异常 / 未确认结果必须分开；只消费严格布尔证据。
+		if isinstance(result, dict) and result.get("send_attempted") is False:
+			err_msg = self._page_error_message(result)
+			return self._chat_action_failure_response(
+				message=f"消息未发送: {err_msg}",
+				payload=self._chat_action_failure_data(
+					action="reply",
+					friend_id=friend_id,
+					error=err_msg,
+					expected_bits=[content],
+					result=result,
+					events=events,
+					extra={
+						"send_attempted": False,
+						"request_sent": False,
+						"outcome_unknown": False,
+						"replay_safe": True,
+					},
+				),
+				error_code="MESSAGE_NOT_SENT",
 			)
 		history: dict[str, Any] | None = None
 		history_attempts = 0

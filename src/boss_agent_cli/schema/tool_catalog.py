@@ -246,6 +246,10 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 					"scale": {"type": "string", "description": "公司规模（如 100-499人），支持逗号分隔多选"},
 					"stage": {"type": "string", "description": "融资阶段（如 已上市、A轮），支持逗号分隔多选"},
 					"job_type": {"type": "string", "description": "职位类型（全职/兼职/实习），支持逗号分隔多选"},
+					"exclude_company": {
+						"type": "string",
+						"description": "本地排除公司名包含关键词的职位，支持英文逗号、中文逗号或顿号分隔多个（不区分大小写）；只匹配结果中的 company 字段，不发送给平台",
+					},
 					"welfare": {"type": "string", "description": "福利筛选，逗号分隔 AND 逻辑（如 双休,五险一金）"},
 					"active": {
 						"type": "string",
@@ -275,20 +279,25 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 		),
 		ToolDefinition(
 			name="boss_detail",
-			description="查看职位详情。参数为 security_id（从 search/recommend 结果获取）。",
+			description="查看职位详情。参数为 security_id（从 search/recommend 结果获取）；结果含公司行业、规模与融资阶段 company_info。",
 			input_schema={
 				"type": "object",
 				"properties": {
 					"security_id": {"type": "string", "description": "职位的 security_id"},
 					"job_id": {"type": "string", "description": "encrypt_job_id，传入可走快速通道"},
 					"lid": {"type": "string", "description": "与 security_id 同一列表项的访问上下文（取自 search 结果，可选）"},
+					"share_text": {
+						"type": "boolean",
+						"description": "在 data 中附加完整职位纯文本分享卡 share_text（默认关闭）",
+						"default": False,
+					},
 				},
 				"required": ["security_id"],
 			},
 		),
 		ToolDefinition(
 			name="boss_greet",
-			description="向招聘者打招呼。需要 security_id 和 job_id。",
+			description="向招聘者打招呼。需要 security_id 和 job_id；受本地 daily_greet_limit 每日上限约束（0 表示不限制），达到上限返回 LOCAL_GREET_LIMIT 且不发出请求。",
 			input_schema={
 				"type": "object",
 				"properties": {
@@ -443,7 +452,7 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 		),
 		ToolDefinition(
 			name="boss_batch_greet",
-			description="搜索后批量打招呼（上限 10）；支持关键词、城市、薪资、经验、学历、行业、规模、阶段与职位类型筛选，未传 limit 时默认最多 5 个",
+			description="搜索后批量打招呼（上限 10）；支持关键词、城市、薪资、经验、学历、行业、规模、阶段与职位类型筛选，未传 limit 时默认最多 5 个；受本地 daily_greet_limit 每日上限约束（0 表示不限制），超出额度的候选记入 skipped",
 			input_schema={
 				"type": "object",
 				"properties": {
@@ -457,6 +466,9 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 					"scale": {"type": "string", "enum": list(SCALE_CODES), "description": "公司规模（如 100-499人）"},
 					"stage": {"type": "string", "enum": list(STAGE_CODES), "description": "融资阶段（如 已上市、A轮）"},
 					"job_type": {"type": "string", "enum": list(JOB_TYPE_CODES), "description": "职位类型（全职/兼职/实习）"},
+					"message": {"type": "string", "description": "自定义打招呼消息；缺省使用平台默认招呼语"},
+					"exclude_keyword": {"type": "string", "description": "本地排除职位标题包含该关键词的岗位，支持逗号分隔多个（不区分大小写）"},
+					"skip_direct_post": {"type": "boolean", "description": "跳过 ATS 直投岗位（仅当 atsDirectPost 为布尔 true 时跳过）", "default": False},
 					"limit": {"type": "integer", "description": "最大打招呼数量", "default": 5, "minimum": 0, "maximum": 10},
 					"dry_run": {"type": "boolean", "description": "预览模式", "default": False},
 				},
@@ -607,7 +619,7 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 		),
 		ToolDefinition(
 			name="boss_stats",
-			description="投递转化漏斗统计（只读聚合打招呼、投递、候选池、监控数据）",
+			description="投递转化漏斗统计（只读聚合打招呼、投递、候选池、监控数据，含本地日历日今日计数）",
 			input_schema={
 				"type": "object",
 				"properties": {
@@ -943,10 +955,18 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 			input_schema={
 				"type": "object",
 				"properties": {
-					"jd_text": {"type": "string", "description": "职位描述文本"},
+					"jd_text": {"type": "string", "description": "职位描述文本（与 job_id 二选一）"},
+					"job_id": {"type": "string", "description": "从缓存读取职位描述的 job_id（与 jd_text 二选一）"},
 					"resume": {"type": "string", "description": "对比的本地简历名称"},
 				},
-				"required": ["jd_text", "resume"],
+				"required": ["resume"],
+				# 两个 JD 来源互斥且至少给一个：同时给出或都不给时 CLI 返回
+				# INVALID_PARAM（Issue #1529、#1576）。
+				"not": {"required": ["jd_text", "job_id"]},
+				"anyOf": [
+					{"required": ["jd_text"]},
+					{"required": ["job_id"]},
+				],
 			},
 		),
 		ToolDefinition(
@@ -1018,7 +1038,7 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 		),
 		ToolDefinition(
 			name="boss_ai_cover_letter",
-			description="基于本地简历与目标岗位起草求职信/自我介绍草稿（仅草稿，不发送）",
+			description="基于本地简历与目标岗位起草求职信/自我介绍草稿（仅草稿，不发送），可选有界评审-修订",
 			input_schema={
 				"type": "object",
 				"properties": {
@@ -1032,6 +1052,13 @@ def _tool_definitions(data: dict[str, Any]) -> list[ToolDefinition]:
 						"default": "简洁专业",
 					},
 					"lang": {"type": "string", "description": "输出语言（zh 中文 / en 英文）", "enum": ["zh", "en"], "default": "zh"},
+					"review_rounds": {
+						"type": "integer",
+						"minimum": 0,
+						"maximum": 3,
+						"default": 0,
+						"description": "评审-修订轮数：0=单次生成（默认），1-3=最多评审轮数，硬上限 3",
+					},
 				},
 				"required": ["resume"],
 				# 两个 JD 来源互斥且至少给一个：同时给出或都不给时 CLI 返回

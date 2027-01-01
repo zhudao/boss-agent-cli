@@ -159,13 +159,14 @@ boss ai polish my-resume
 
 ## 相关命令
 
-- `boss ai analyze-jd <jd>` — 职位匹配分析
+- `boss ai analyze-jd <jd> --resume <resume>` 或 `boss ai analyze-jd --job-id <job_id> --resume <resume>` — 职位匹配分析（JD 文本与缓存 job_id 二选一）
 - `boss ai polish <resume>` — 简历通用润色
 - `boss ai optimize <resume> --jd <jd>` — 针对岗位定向优化
 - `boss ai suggest <resume> --jd <jd>` — 求职改进建议
 - `boss ai reply <message>` — 招聘者消息回复草稿
 - `boss ai interview-prep <jd>` — 模拟面试题生成
 - `boss ai chat-coach <chat>` — 沟通教练
+- `boss ai cover-letter <resume> --jd <jd> [--review-rounds 0-3]` — 求职信草稿（可选有界评审-修订，默认 0 次评审）
 - `boss ai local status` — 查看本地模型配置、推荐清单和导入登记
 - `boss ai local configure --runtime ollama --model <模型名>` — 配置本地 OpenAI 兼容模型服务
 - `boss ai local pull --model <模型名> --confirm-download` — 下载本地模型权重

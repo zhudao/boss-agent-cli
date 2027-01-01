@@ -70,6 +70,7 @@ const editor = {{
 	assert data["result"]["ok"] is True
 	assert data["sends"] == 1
 	assert data["html"] == "hello<br>world"
+	assert data["result"]["send_attempted"] is True
 
 
 def test_send_still_refuses_a_persistently_disabled_editor(tmp_path):
@@ -90,6 +91,7 @@ const editor = {{
 	assert data["result"]["ok"] is False
 	assert "disabled" in data["result"]["error"]
 	assert data["sends"] == 0
+	assert data["result"]["send_attempted"] is False
 
 
 def test_send_refuses_when_conversation_switches_away(tmp_path):
@@ -114,6 +116,7 @@ const editor = {{
 	assert data["html"] == ""
 	assert data["draft"] == {}
 	assert data["keyups"] == 0
+	assert data["result"]["send_attempted"] is False
 
 
 def test_send_refuses_while_conversation_is_loading(tmp_path):
@@ -132,6 +135,52 @@ const editor = {{
 
 	assert data["result"]["ok"] is False
 	assert data["sends"] == 0
+	assert data["result"]["send_attempted"] is False
+
+
+def test_send_refuses_when_input_is_disconnected(tmp_path):
+	data = _run(
+		tmp_path,
+		f"""
+input.isConnected = false;
+const editor = {{
+	disabled: false, ['conversationLoading$']: false, uniqueId: 'u1', draft: {{}},
+	conversation$: {{ friendId: 101 }},
+	handleKeyup() {{ runs.keyups = (runs.keyups || 0) + 1; }},
+	sendText() {{ runs.sends += 1; return {{ ok: true }}; }},
+}};
+{_ACTION}
+""",
+	)
+
+	assert data["result"]["ok"] is False
+	assert data["result"]["send_attempted"] is False
+	assert data["sends"] == 0
+	assert data["keyups"] == 0
+	assert data["html"] == ""
+	assert data["draft"] == {}
+	assert "not ready" in data["result"]["error"]
+
+
+def test_send_refuses_when_handle_keyup_throws(tmp_path):
+	data = _run(
+		tmp_path,
+		f"""
+const editor = {{
+	disabled: false, ['conversationLoading$']: false, uniqueId: 'u1', draft: {{}},
+	conversation$: {{ friendId: 101 }},
+	handleKeyup() {{ throw new Error('input callback failed'); }},
+	sendText() {{ runs.sends += 1; return {{ ok: true }}; }},
+}};
+{_ACTION}
+""",
+	)
+
+	assert data["result"]["ok"] is False
+	assert data["result"]["send_attempted"] is False
+	assert data["sends"] == 0
+	assert any("handleKeyup threw" in line for line in data["result"]["log"])
+	assert "not ready" in data["result"]["error"]
 
 
 def test_send_aborts_during_disabled_wait_when_conversation_switches_away(tmp_path):
@@ -155,6 +204,7 @@ const editor = {{
 
 	assert data["result"]["ok"] is False
 	assert "switched away" in data["result"]["error"]
+	assert data["result"]["send_attempted"] is False
 	assert data["sends"] == 0
 	assert data["keyups"] == 1
 	assert data["cleared"] is False
@@ -182,6 +232,7 @@ const editor = {{
 
 	assert data["result"]["ok"] is False
 	assert "loading" in data["result"]["error"]
+	assert data["result"]["send_attempted"] is False
 	assert data["sends"] == 0
 	assert data["cleared"] is False
 	assert data["elapsed"] < 800

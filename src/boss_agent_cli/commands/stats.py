@@ -11,6 +11,7 @@ import html
 import sqlite3
 import stat
 import time
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,10 @@ from boss_agent_cli.display import (
 	json_forced,
 	open_file_command,
 	render_action_result,
+)
+from boss_agent_cli.services.local_day import (
+	count_greeted_since,
+	local_day_start_ts as _local_day_start_ts,
 )
 from boss_agent_cli.services.output_path import prepare_output_path
 from boss_agent_cli.services.text_files import sanitize_surrogates, write_text_atomic
@@ -60,7 +65,12 @@ def _ratio(numer: int, denom: int) -> float:
 	return round(numer / denom, 4)
 
 
-def _collect_stats(db_path: Path, days: int) -> dict[str, Any]:
+def _collect_stats(
+	db_path: Path,
+	days: int,
+	now: datetime | None = None,
+	tz: tzinfo | None = None,
+) -> dict[str, Any]:
 	"""从 SQLite 收集漏斗数据，返回结构化 dict。
 
 	只有 ``FileNotFoundError`` 才算缓存尚未建立：3.14 的 ``exists()`` 会把
@@ -84,6 +94,7 @@ def _collect_stats(db_path: Path, days: int) -> dict[str, Any]:
 	if mode is None:
 		return {
 			"funnel": {"greeted": 0, "applied": 0, "shortlist": 0, "watch_hits": 0},
+			"today": {"greeted": 0, "applied": 0, "shortlist": 0, "watch_hits": 0},
 			"conversion": {"apply_rate": 0.0, "shortlist_rate": 0.0},
 			"window_days": days,
 			"note": "缓存尚未建立，先跑一次 search/greet/apply 再查看",
@@ -95,7 +106,16 @@ def _collect_stats(db_path: Path, days: int) -> dict[str, Any]:
 	if not stat.S_ISREG(mode):
 		raise OSError(errno.EINVAL, "缓存库不是普通文件", str(db_path))
 
-	since = time.time() - days * 86400
+	if now is None:
+		current_ts = time.time()
+		current = datetime.fromtimestamp(current_ts, tz=timezone.utc)
+	else:
+		current = now
+		if current.tzinfo is None:
+			current = current.replace(tzinfo=tz) if tz is not None else current.astimezone()
+		current_ts = current.timestamp()
+	since = current_ts - days * 86400
+	today_start = _local_day_start_ts(current, tz=tz)
 	conn = sqlite3.connect(str(db_path))
 	try:
 		try:
@@ -107,10 +127,21 @@ def _collect_stats(db_path: Path, days: int) -> dict[str, Any]:
 			applied_total = _count_records(conn, "apply_records")
 			shortlist_total = _count_records(conn, "shortlist_records")
 
-			greeted_window = _count_records(conn, "greet_records", window=("greeted_at", since))
+			greeted_window = count_greeted_since(conn, since)
 			applied_window = _count_records(conn, "apply_records", window=("applied_at", since))
 			shortlist_window = _count_records(conn, "shortlist_records", window=("created_at", since))
 			watch_window = _count_records(conn, "watch_hits", window=("first_seen_at", since))
+
+			greeted_today = count_greeted_since(conn, today_start)
+			applied_today = _count_records(
+				conn, "apply_records", window=("applied_at", today_start)
+			)
+			shortlist_today = _count_records(
+				conn, "shortlist_records", window=("created_at", today_start)
+			)
+			watch_today = _count_records(
+				conn, "watch_hits", window=("first_seen_at", today_start)
+			)
 		except sqlite3.DatabaseError as exc:
 			# 锁冲突和磁盘错误交给 CLI 分流，避免给出删库指引（Issue #1718）。
 			if is_cache_busy_error(exc) or is_cache_local_io_error(exc):
@@ -133,6 +164,12 @@ def _collect_stats(db_path: Path, days: int) -> dict[str, Any]:
 			"applied": applied_window,
 			"shortlist": shortlist_window,
 			"watch_hits": watch_window,
+		},
+		"today": {
+			"greeted": greeted_today,
+			"applied": applied_today,
+			"shortlist": shortlist_today,
+			"watch_hits": watch_today,
 		},
 		"conversion": {
 			"apply_rate": _ratio(applied_total, greeted_total),
@@ -174,6 +211,8 @@ def _render_html(ctx: click.Context, data: dict[str, Any]) -> str:
 	"""渲染自包含交互式 HTML 报表（纯 CSS + SVG，无外部依赖）。"""
 	funnel = data.get("funnel", {})
 	window = data.get("window", {})
+	raw_today = data.get("today")
+	today: dict[str, Any] = raw_today if isinstance(raw_today, dict) else {}
 	conversion = data.get("conversion", {})
 
 	greeted = int(funnel.get("greeted", 0))
@@ -301,17 +340,17 @@ footer a {{ color: var(--accent); text-decoration: none; }}
 		<div class="card accent">
 			<div class="label">打招呼总数</div>
 			<div class="value">{greeted}</div>
-			<div class="sub">累计 · 窗口 {window.get("greeted", 0)}</div>
+			<div class="sub">累计 · 窗口 {window.get("greeted", 0)} · 今日 {today.get("greeted", 0)}</div>
 		</div>
 		<div class="card success">
 			<div class="label">投递总数</div>
 			<div class="value">{applied}</div>
-			<div class="sub">累计 · 窗口 {window.get("applied", 0)}</div>
+			<div class="sub">累计 · 窗口 {window.get("applied", 0)} · 今日 {today.get("applied", 0)}</div>
 		</div>
 		<div class="card warning">
 			<div class="label">候选池</div>
 			<div class="value">{shortlist}</div>
-			<div class="sub">累计 · 窗口 {window.get("shortlist", 0)}</div>
+			<div class="sub">累计 · 窗口 {window.get("shortlist", 0)} · 今日 {today.get("shortlist", 0)}</div>
 		</div>
 		<div class="card">
 			<div class="label">投递转化率</div>
@@ -366,6 +405,7 @@ def _render_stats(ctx: click.Context, data: dict[str, Any]) -> None:
 	days = data.get("window_days", 30)
 	funnel = data.get("funnel", {})
 	window = data.get("window", {})
+	today = data.get("today")
 	conversion = data.get("conversion", {})
 
 	table = Table(title=f"求职漏斗 · 最近 {days} 天")
@@ -378,6 +418,18 @@ def _render_stats(ctx: click.Context, data: dict[str, Any]) -> None:
 		recent = window.get(key)
 		table.add_row(label, "-" if total is None else str(total), "-" if recent is None else str(recent))
 	display.console.print(table)
+
+	if isinstance(today, dict):
+		today_parts = " / ".join(
+			f"{label} {today.get(key) if today.get(key) is not None else '-'}"
+			for label, key in (
+				("打招呼", "greeted"),
+				("投递", "applied"),
+				("候选池", "shortlist"),
+				("监控命中", "watch_hits"),
+			)
+		)
+		display.console.print(f"  [dim]今日（本地）：[/dim]{display.escape_markup(today_parts)}")
 
 	display.console.print(f"  [dim]打招呼 → 投递[/dim]    {_percent(conversion.get('apply_rate'))}")
 	display.console.print(f"  [dim]打招呼 → 候选池[/dim]  {_percent(conversion.get('shortlist_rate'))}")

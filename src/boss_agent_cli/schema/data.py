@@ -213,6 +213,11 @@ SCHEMA_DATA = {
 					"description": "职位类型（全职/兼职/实习），支持逗号分隔多选",
 					"choices": ["全职", "兼职", "实习"],
 				},
+				"--exclude-company": {
+					"type": "string",
+					"default": None,
+					"description": "本地排除公司名包含关键词的职位，支持英文逗号、中文逗号或顿号分隔多个（不区分大小写）；只匹配结果中的 company 字段，不发送给平台",
+				},
 				"--welfare": {
 					"type": "string",
 					"default": None,
@@ -257,7 +262,7 @@ SCHEMA_DATA = {
 			},
 		},
 		"detail": {
-			"description": "查看职位完整信息（职位描述、地址、招聘者信息）。传入 --job-id 走 httpx 快速通道（毫秒级），否则先查缓存、最后降级浏览器通道（秒级）",
+			"description": "查看职位完整信息（职位描述、地址、招聘者信息、公司行业/规模/融资阶段）。传入 --job-id 走 httpx 快速通道（毫秒级），否则先查缓存、最后降级浏览器通道（秒级）",
 			"args": [
 				{
 					"name": "security_id",
@@ -276,10 +281,15 @@ SCHEMA_DATA = {
 					"default": "",
 					"description": "列表项 ID（可选，从 search/recommend 结果的 lid 字段获取，提高匹配精度）",
 				},
+				"--share-text": {
+					"type": "bool",
+					"default": False,
+					"description": "在成功结果的 data 中附加 share_text 字段（完整职位纯文本分享卡，仅含有效字段；默认关闭）",
+				},
 			},
 		},
 		"greet": {
-			"description": "向指定招聘者打招呼。",
+			"description": "向指定招聘者打招呼；受本地配置 daily_greet_limit 每日上限约束（0 表示不限制）。",
 			"args": [
 				{"name": "security_id", "required": True, "description": "安全 ID"},
 				{"name": "job_id", "required": True, "description": "加密职位 ID"},
@@ -293,7 +303,7 @@ SCHEMA_DATA = {
 			},
 		},
 		"batch-greet": {
-			"description": "搜索后按显式数量上限批量打招呼。",
+			"description": "搜索后按显式数量上限批量打招呼；受本地配置 daily_greet_limit 每日上限约束（0 表示不限制），超出额度的候选记入 skipped。",
 			"args": [
 				{"name": "query", "required": True, "description": "搜索关键词"},
 			],
@@ -341,6 +351,21 @@ SCHEMA_DATA = {
 					"default": None,
 					"description": "职位类型（全职/兼职/实习）",
 					"choices": ["全职", "兼职", "实习"],
+				},
+				"--message": {
+					"type": "string",
+					"default": "",
+					"description": "自定义打招呼消息（省略使用默认招呼语）",
+				},
+				"--exclude-keyword": {
+					"type": "string",
+					"default": None,
+					"description": "本地排除职位标题包含该关键词的岗位，支持逗号分隔多个（不区分大小写，不发送给平台）",
+				},
+				"--skip-direct-post": {
+					"type": "bool",
+					"default": False,
+					"description": "跳过 ATS 直投岗位（仅当原始字段 atsDirectPost 为布尔 true 时跳过）",
 				},
 				"--count": {
 					"type": "int",
@@ -659,6 +684,12 @@ SCHEMA_DATA = {
 					"--max-details": {"type": "int", "default": None, "minimum": 1, "description": "每个 crawl run 的详情请求上限（≥1）"},
 					"--max-seconds": {"type": "int", "default": None, "minimum": 1, "description": "每个 crawl run 的墙钟秒数上限（≥1）"},
 					"--max-retries": {"type": "int", "default": None, "minimum": 0, "description": "单请求的重试次数上限（≥0）"},
+					"--saturation-pages": {
+						"type": "int",
+						"default": None,
+						"minimum": 1,
+						"description": "连续无新增职位的列表页数上限（默认 3）",
+					},
 				},
 				"run": {
 				"description": "开始一个可恢复的 DP 批量采集任务。",
@@ -1070,7 +1101,7 @@ SCHEMA_DATA = {
 				"--privacy": {
 					"type": "bool",
 					"default": False,
-					"description": "清理本地敏感数据（登录会话、简历、聊天快照、导出文件，以及 crawl 任务、预算与导出）；清理后需要重新登录",
+					"description": "清理本地敏感数据（登录会话、简历、聊天快照、导出文件、AI API 密钥，以及 crawl 任务、预算与导出）；清理后需要重新登录并重新配置 AI 密钥",
 				},
 				"--risk-lock": {
 					"type": "bool",
@@ -1099,7 +1130,7 @@ SCHEMA_DATA = {
 			},
 		},
 		"stats": {
-			"description": "投递转化漏斗统计（只读聚合打招呼/投递/候选池/监控）",
+			"description": "投递转化漏斗统计（只读聚合打招呼/投递/候选池/监控；today 为本地日历日今日计数）",
 			"args": [],
 			"options": {
 				"--days": {"type": "int", "default": 30, "minimum": 0, "maximum": 36500, "description": "统计窗口天数"},
@@ -1276,8 +1307,9 @@ SCHEMA_DATA = {
 				"analyze-jd": {
 				"description": "分析职位描述并评估简历匹配度。",
 					"args": [
-						{"name": "jd_text", "required": True, "description": "职位描述文本或 @文件路径"},
+						{"name": "jd_text", "required": False, "description": "职位描述文本或 @文件路径；与 --job-id 必须且只能给一个"},
 					],
+					"--job-id": {"type": "string", "default": None, "description": "从缓存读取职位描述的 job_id；与 JD_TEXT 必须且只能给一个"},
 					"--resume": {"type": "string", "required": True, "description": "对比的本地简历名称"},
 				},
 				"polish": {
@@ -1352,7 +1384,7 @@ SCHEMA_DATA = {
 					"--job-id": {"type": "string", "default": None, "description": "从缓存读取职位描述的 job_id；与 --jd 必须且只能给一个"},
 				},
 				"cover-letter": {
-				"description": "基于本地简历与目标岗位起草求职信/自我介绍（仅草稿，不发送）。",
+				"description": "基于本地简历与目标岗位起草求职信/自我介绍（仅草稿，不发送），可选有界评审-修订。",
 					"args": [
 						{"name": "resume_name", "required": True, "description": "本地简历名称"},
 					],
@@ -1370,6 +1402,13 @@ SCHEMA_DATA = {
 						"description": "输出语言（zh 中文 / en 英文）",
 						"enum": ["zh", "en"],
 					},
+					"--review-rounds": {
+						"type": "int",
+						"default": 0,
+						"minimum": 0,
+						"maximum": 3,
+						"description": "评审-修订轮数：0=单次生成（默认），1-3=最多评审轮数，硬上限 3",
+					},
 				},
 			},
 			"subcommands": {
@@ -1385,7 +1424,7 @@ SCHEMA_DATA = {
 				"chat-coach": "基于聊天记录诊断沟通状态并给出下一步建议",
 				"suggest-keywords": "基于候选池分析推荐搜索关键词组合",
 				"resume-optimize": "基于目标岗位优化简历措辞（仅建议，不修改简历）",
-				"cover-letter": "基于本地简历与目标岗位起草求职信/自我介绍（仅草稿，不发送）",
+				"cover-letter": "基于本地简历与目标岗位起草求职信/自我介绍（仅草稿，不发送），可选有界评审-修订",
 			},
 		},
 		"agent": {

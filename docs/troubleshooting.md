@@ -391,6 +391,7 @@ httpx 带着从 Chrome 拷出来的 Cookie，把 `__zp_stoken__` 当查询参数
 | `CONFIRMATION_REQUIRED` | 未确认操作目标与内容 | 先用 `hr greet --dry-run`、`hr accept-resume <friend_id> --message-id <mid> --dry-run`、`hr collect --geek-id <id> --security-id <id> --dry-run` 或 `hr location <friend_id> --dry-run` 预览；操作者明确批准后才加 `--yes`，Agent 不可自行补确认 |
 | `RESUME_ACCEPT_RESULT_UNKNOWN` | 同意附件简历请求的结果未确认 | 保留 `accepted=null`，在官方页面核对请求状态；禁止自动重试同意操作 |
 | `ACTION_UNCONFIRMED` | 写请求已发出，但响应中断、不是 JSON 或页面动作未确认，结果可能已生效（也包括执行进程在结果确认前被终止，`--resume` 结算出的同码失败） | 禁止自动重发：求职者用 `boss chat` 核对招呼、`boss me --section deliver` 核对投递；招聘者用 `boss hr chatmsg <friend_id>` 核对。信封带 `replay_safe: false` 与 `outcome_unknown: true`，后继命令保留本次数据目录；招聘者页面动作还可能带页面日志、WS 统计（`ws_evidence`，含 `ws_send_without_text`：有发送帧但读不出文本的条数）与历史回读证据（`history_checked` / `history_matched_count` / `history_attempts` / `history_new_count` / `history_self_count` / `history_recipient_count`） |
+| `MESSAGE_NOT_SENT` | 聊天页面在调用 `sendText()` 前就确定前置条件不满足（例如会话切换或编辑器仍在加载），本次没有发出消息 | 修复聊天页面状态后可安全重试；信封带 `send_attempted: false`、`request_sent: false`、`outcome_unknown: false`、`replay_safe: true`，无需先核对平台记录 |
 | `EXCHANGE_NOT_AVAILABLE` | 换电话/换微信按钮还没解锁（你还没在这个会话里发过消息），本次未发出任何请求 | 先回复候选人（`boss hr reply <friend_id> <消息>` 或 `boss hr request-resume <friend_id>`），再重新交换；`error.details` 里有命中的禁用信号 |
 | `GREET_RESULT_UNKNOWN` | 已预约发送，但结果未确认 | 用 `boss hr chat --job-id <id>` 核对会话，禁止自动重发；本地保留预约，必要时在官方页面处理 |
 | `LOCATION_ALREADY_SENT` | 同一候选人会话已发送过工作地点卡片，本地记录阻止重复发送 | 用 `boss hr chatmsg <friend_id>` 核对地点卡；不要删除本地记录来重发 |
@@ -407,6 +408,7 @@ httpx 带着从 Chrome 拷出来的 Cookie，把 `__zp_stoken__` 当查询参数
 | `CACHE_BUSY` | 本地缓存库 `cache/boss_agent.db` 正被其他连接写入（`database is locked`），SQLite busy timeout 内拿不到写锁 | 等待占用缓存的 boss 命令或程序结束写入后重试；库文件本身完好，不需要删除，平台数据不受影响。持续出现时检查是否有残留的 boss 后台任务 |
 | `ALREADY_APPLIED` | 已发起过投递 / 立即沟通 | 跳过；用 `boss me --section deliver` 查看投递记录，或用 `boss chat` 跟进 |
 | `GREET_LIMIT` | 今日次数用完 | 告知用户 |
+| `LOCAL_GREET_LIMIT` | 已达到本地每日打招呼上限（本地配置 `daily_greet_limit`，按本地时区日历日统计今日成功招呼），请求未发出 | 明日再试（按本地日历日），或提高配置 `daily_greet_limit`（如 `boss config set daily_greet_limit 20`；0 表示不限制）；`error.details` 含 `limit` / `used` / `outcome_unknown: false` / `request_sent: false`，`batch-greet` 超出额度的候选在 `skipped`；向导 `greet` goal 会在发送前停止并保存失败检查点 |
 | `NETWORK_ERROR` | 网络错误 | 重试 |
 | `UNKNOWN` | 平台返回了未识别的错误（无法按登录过期 / 限流 / 风控归类），写操作的响应无法证明动作没有发生 | 不自动重试：先在官方页面核对本次操作是否生效，用 `boss doctor` 检查登录态与网络，确认后再执行一次；仍失败请附上命令与 `error.message` 提交 issue。信封始终带 `replay_safe: false`；浏览器通道对写请求拿到非 JSON 响应时会直接归为 `ACTION_UNCONFIRMED` |
 | `INTERNAL_ERROR` | CLI 内部错误或平台返回了未预期的数据结构 | 不要重试；升级到最新版本，仍出现时附上命令与 error.message 提交 issue |
@@ -416,6 +418,7 @@ httpx 带着从 Chrome 拷出来的 Cookie，把 `__zp_stoken__` 当查询参数
 | `AI_PARSE_ERROR` | AI 返回结果解析失败 | 重试（模型输出不稳定时可能发生） |
 | `PLATFORM_NOT_SUPPORTED` | 当前平台不支持该角色或子命令 | 切换到支持的平台 |
 | `BROWSER_KERNEL_MISSING` | patchright 浏览器内核缺失或版本不匹配（含非登录命令：`search` / `detail` / `greet` / `chat` / `me` / `wizard` 等启动浏览器时，以及 `resume export --format pdf`） | `<运行 boss 的解释器> -m patchright install chromium`（信封 `recovery_action` 给出完整命令）；缺 headless shell 时运行同一解释器的 `-m patchright install chromium-headless-shell`。这是确定性失败，重试不会成功 |
+| `BROWSER_START_FAILED` | 本地浏览器或系统依赖启动失败（非内核缺失，例如缺少 `libnss3.so` 等共享库、无执行权限或启动器立即退出），命令在发出任何平台请求前就失败 | 不要自动重试：先运行 `boss doctor` 检查浏览器内核与系统依赖，按 `error.details.cause` 修复（如安装缺失共享库或修正权限）后，再手动重新执行原命令 |
 
 ## Windows smoke checklist
 
