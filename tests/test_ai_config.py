@@ -3,6 +3,7 @@
 import re
 
 import pytest
+from cryptography.fernet import Fernet
 
 from boss_agent_cli.ai.config import (
 	AIConfigStore,
@@ -28,6 +29,7 @@ _EXPECTED_PROVIDERS = frozenset({
 	"zhipu",
 	"siliconflow",
 	"opendesign-go",
+	"worldrouter",
 	"ollama",
 	"vllm",
 	"custom",
@@ -73,6 +75,15 @@ def test_api_key_different_machine_id(tmp_path, monkeypatch):
 	monkeypatch.setenv("BOSS_AGENT_MACHINE_ID", "machine-b")
 	store_b = AIConfigStore(tmp_path)
 	assert store_b.get_api_key() is None
+
+
+def test_api_key_non_utf8_plaintext_returns_none(tmp_path, monkeypatch):
+	"""可解密但非 UTF-8 的密文按无效 API key 处理。"""
+	store = _make_store(tmp_path, monkeypatch)
+	store._key_path.parent.mkdir(parents=True, exist_ok=True)
+	store._key_path.write_bytes(Fernet(store._derive_key()).encrypt(b"\xff"))
+
+	assert store.get_api_key() is None
 
 
 # ── config save/load ─────────────────────────────────────────
@@ -189,6 +200,13 @@ def test_base_url_opendesign_go(tmp_path, monkeypatch):
 	store = _make_store(tmp_path, monkeypatch)
 	store.save_config(ai_provider="opendesign-go")
 	assert store.get_base_url() == "https://amr-link.open-design.ai/v1"
+
+
+def test_base_url_worldrouter(tmp_path, monkeypatch):
+	"""WorldRouter OpenAI 兼容入口。"""
+	store = _make_store(tmp_path, monkeypatch)
+	store.save_config(ai_provider="worldrouter")
+	assert store.get_base_url() == "https://inference-api.worldrouter.ai/v1"
 
 
 def test_base_url_ollama(tmp_path, monkeypatch):

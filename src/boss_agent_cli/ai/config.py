@@ -45,6 +45,7 @@ PROVIDER_BASE_URLS: dict[str, str | None] = {
 	"zhipu": "https://open.bigmodel.cn/api/paas/v4",
 	"siliconflow": "https://api.siliconflow.cn/v1",
 	"opendesign-go": "https://amr-link.open-design.ai/v1",
+	"worldrouter": "https://inference-api.worldrouter.ai/v1",
 	"ollama": "http://localhost:11434/v1",
 	"vllm": "http://localhost:8000/v1",
 	"custom": None,
@@ -363,10 +364,12 @@ class AIConfigStore:
 			return None
 		fernet = Fernet(self._derive_key())
 		try:
-			plaintext = fernet.decrypt(encrypted)
-		except (InvalidToken, ValueError):
+			plaintext = fernet.decrypt(encrypted).decode("utf-8")
+		except (InvalidToken, UnicodeDecodeError, ValueError):
+			# Fernet 校验通过但历史/外部密文可能携带非 UTF-8 字节；按
+			# 损坏凭据处理，不能让 UnicodeDecodeError 泄漏为 CLI 内部错误。
 			return None
-		return plaintext.decode("utf-8")
+		return plaintext
 
 	def api_key_is_set(self) -> bool:
 		"""是否存有可用的 API key；空串与纯空白按未设置处理（Issue #1499）。

@@ -10,6 +10,7 @@
 
 ### Added
 
+- `boss ai config` 新增 `worldrouter` OpenAI 兼容 provider 预设（默认端点 `https://inference-api.worldrouter.ai/v1`，同步更新 `--provider` 帮助文案、schema 描述、中英文模型接入文档与单元测试）。
 - 本地每日打招呼上限：`config.json` / `boss config set` 新增 `daily_greet_limit`（默认 `0` 不限制，拒绝负数、布尔值与非整数）；按本地时区当天零点统计 `greet_records` 中已成功招呼数（与 `boss stats` 的 `today.greeted` 共用同一本地日与计数实现）。达到上限时 `boss greet`、`boss batch-greet` 与向导 `greet` goal（`candidate_greet`）在发出平台请求前返回/保存可恢复错误码 `LOCAL_GREET_LIMIT`（`error.details` 含 `limit` / `used` / `outcome_unknown: false` / `request_sent: false`）；`batch-greet` 剩余额度不足时只发送额度内候选，超出候选记入 `skipped` 并注明本地每日上限，`--dry-run` 不受限且不计数。同步更新 `boss schema`、MCP 工具描述、wizard 渲染文案与中英文命令/排错文档。
 - `boss stats` 新增 `today` 计数（`greeted` / `applied` / `shortlist` / `watch_hits`），按本地时区当日 00:00 至今统计，与累计 `funnel`、滚动 `window` 在同一 SQLite 读取快照内查询；TTY 与 HTML 报表同步展示今日计数，缓存尚未建立时返回全 0。
 - `boss detail` 输出补齐 `company_info`（行业 / 规模 / 融资阶段）：httpx 快速通道从 `brandComInfo` 归一，浏览器 `job_card` 兜底通道与 `JobDetail.from_api` 输出同形三键；字段缺失、类型漂移或纯空白归一为空串。TTY 详情面板仅在字段非空时展示，`boss schema` 与中英文命令参考同步说明。
@@ -19,7 +20,12 @@
 
 ### Fixed
 
+- 浏览器 CDP 连接失败后的 `/json/version` WS 回退现在用 `is_valid_cdp_http_url` 判定候选是否为 HTTP 端点，而不是大小写敏感的 `startswith("http")`：显式传入大写 scheme 的 `HTTP://` / `HTTPS://` CDP 端点连接失败后不再跳过回退，畸形或非回环端点仍被拒绝且不会在回退判定处抛 `ValueError`。
+- CDP 端点转 HTTP 基址现在按小写 scheme 比较并同时识别 `WS://`/`WSS://` 与 `HTTP://`/`HTTPS://`，IPv6 主机保留方括号、畸形端口返回 `None`，避免大写或 IPv6 端点漏建共享 CDP 基址而绕过共享浏览器保护或回退到默认 CDP 地址。
+- `scripts/verify_release.py` 的安装探针输出解析遇到超长整数或极深嵌套 JSON 时报告 `安装探针输出无法解析` / 失败步骤，不再让裸 `ValueError` / `RecursionError` 逃出；`allow_failure` 命令的非零退出报告解析同样覆盖 `RecursionError`。
+- 发布脚本的 TOML/JSON 解析边界收紧：`release_receipt.py` / `check_receipt_tags.py` / `package_portable.py` 读取极深嵌套 TOML 时不再让裸 `RecursionError` 逃出，按既定格式错误口径拒绝或报 `PortableBuildError`；`update_contributors.py` 解析 GitHub 响应遇到超长整数或极深嵌套 JSON 时转为可读 `ValueError`。
 - 浏览器扫码登录在最终未取得可用 `stoken` 时拒绝落盘凭证，避免空 `stoken` 覆盖已有有效登录态。
+- 招聘者最近消息批量查询只接受正整数 `friendId`：平台成功载荷中的 `0` / 负数以及映射键中的非正 ID 不再进入 `userLastMsg` 请求，避免把非法联系人 ID 发往平台。
 - 可恢复 crawl 新增 `saturation_pages`（默认 `3`）饱和保护：连续列表页没有成功落库的新职位时保存断点并以 `stopped` 结束，不伪造平台 `hasMore=false` 或 `completed`；成功 `crawl resume` 会重置连续无新增计数和停止原因。
 - 福利筛选英文关键词改为 ASCII 词边界匹配：`Go` 不再误命中 `Google`、`AI` 不再误命中 `EMAIL`/`Maintained`、`SQL` 不再误命中 `MySQL`、`C++` 不再误命中 `C++Builder`；中文及含非 ASCII 字符的关键词保持子串匹配，匹配仍区分大小写，空/纯空白关键词不再匹配任意文本，非字符串关键词跳过不崩溃。
 - `boss agent stats` 的 `today_executed` 改按本地日历日归日：事件时间戳解析为带时区时间后换算到本地日期再与今日比较，修复 UTC+8 等非 UTC 时区要到 08:00 才翻日的问题；兼容历史无时区时间戳，畸形或非字符串值按不计入处理且不再导致崩溃。
@@ -28,7 +34,7 @@
 - 原子写入本地 JSON/文本及简历 HTML/PDF 导出时，新建父目录链收紧到 `0700`（已存在目录不改），并安全折叠 `..`、拒绝跨越符号链接的路径，避免宽松 umask 暴露导出内容或留下悬空父层。
 - 本地浏览器非内核启动失败（缺少共享库、无执行权限、启动器立即退出等）归类为不可重试的 `BROWSER_START_FAILED`：`search` / `detail` / `me` / `resume` / `wizard` / 登录链路不再落入 `NETWORK_ERROR` 被 Agent 无限重试；信封携带 `origin=local_startup`、`request_attempted=false`、`request_sent=false`、`response_received=false`，并引导先运行 `boss doctor` 检查系统依赖、修复后手动重新执行。
 - 空白门禁不再对干净工作树假绿：新增 `scripts/check_diff_whitespace.py`，同时检查未暂存、已暂存与相对 base（PR `base.sha` / push `before` / 发布上一 tag，经 `merge-base`）的已提交尾随空白与冲突标记；`ci.yml` lint、`release.yml` preflight 与 `quality_baseline.py` 的 `diff-check` 步骤统一调用它，缺 base 或首推全零 `before` 回退 `HEAD^` 并给出提示。
-- 修复薪资区间解析：`10k-20k`、`10K-20K`、`8k-15k` 等双侧带 K 写法此前只匹配左侧返回 `(10, 10)`，现按完整区间解析并保留原有 `20-50K` / `3K以下` 等行为；日薪格式（`200-300元/天`、`￥150-200/天`、`150元/天`、`日薪150-200` 等）按每月 22 个工作日折算为 K。
+- 修复职位搜索 URL 的 `position` 筛选被白名单丢弃：从 BOSS 直聘网页复制的职位类目条件现在会原样传入搜索请求。
 - 求职者侧打招呼响应更保守：`response_message()` 只从顶层字符串与白名单嵌套 toast / `chatRemindDialog` 叶子提取文案，不序列化结构化载荷；`greet`、`batch-greet` 与向导在 `code=0` 响应命中嵌套额度上限文案时返回 `GREET_LIMIT` 并释放预约，命中 `chatRemindDialog` 或「开聊提醒」且无发送成功证据时返回 `ACTION_UNCONFIRMED`（`outcome_unknown=true`、`replay_safe=false`）并保留预约，避免把未确认的招呼误报为已发送或自动重发。
 - 招聘者回复现在区分调用 `sendText()` 前已确定未发送与调用后的未知结果：新增 `MESSAGE_NOT_SENT`，携带 `send_attempted=false`、`request_sent=false`、`outcome_unknown=false`、`replay_safe=true`，页面状态修复后可安全重试；调用 `sendText()` 后仍按 `ACTION_UNCONFIRMED` 处理；输入框脱离 DOM 或 `handleKeyup` 前置回调失败时不再进入 `sendText()`。
 - `clean --privacy` 现在会清理本地 AI API key 文件 `ai/api_key.enc`，避免敏感凭据残留。
@@ -36,8 +42,13 @@
 - macOS 浏览器 Cookie 导入在首个 profile 的库读取失败时会继续尝试同一浏览器的后续已登录 profile；明确的解密失败会立即停止，避免重复触发钥匙串授权。
 - 收紧多处边界状态：登录出站 guard 阻断不再降级到 CDP/扫码，缺失 session 文件的 stoken 新鲜度改报 warn，职位文本列表和 HTTP 详情 ID 归一化，弃用招聘者端点保留未知写结果证据，原子写临时文件清理失败不覆盖成功结果，crawl 饱和停止优先保留用户 stop 标记。
 - MCP `call_tool` 对非对象 `arguments` 统一返回 `INVALID_PARAM` 七键错误信封，避免 `TypeError` / `ValueError` 泄漏为内部错误。
+- MCP `boss_wizard` 的 `inputs` 等参数极深嵌套导致映射层 `json.dumps` 抛 `RecursionError` 时转为 `INVALID_PARAM` 七键错误信封并提示减少嵌套，不再泄漏为 MCP 内部错误且不启动 CLI 子进程。
 - Linux 读取 `/etc/machine-id` 时仅将文件缺失视为可回退状态；权限或其他本地 I/O 错误不再静默切换 hostname fingerprint，避免 TokenStore 用不同机器标识派生出无法解密的登录态。
 - SQLite shortlist 标签列发生数字类型漂移时按损坏值丢弃，避免 `json.loads()` 的 `TypeError` 泄漏为 shortlist 读取内部错误。
+- AI API 密钥密文解密成功但明文不是 UTF-8 时按损坏凭据处理，避免 `UnicodeDecodeError` 泄漏为内部错误。
+- 招聘者交换联系方式 / 求简历的写后回读在动作卡片 `body` 为极深嵌套 JSON 字符串时按非动作卡片跳过，避免 `json.loads()` 的 `RecursionError` 中断已发出写操作的确认链路。
+- 复用已有 Chrome 登录态时，业务响应的极深嵌套 JSON 解析按正文读取失败处理（`inspection_incomplete`），避免 `RecursionError` 逃出响应回调导致风险判定被跳过或误报为网络错误。
+- 聊天页 CDP 帧解析遇到畸形、极深嵌套或非对象 JSON 时跳过该帧继续等待 `Runtime.evaluate` 结果，避免 `JSONDecodeError` / `RecursionError` / `AttributeError` 中断页面动作或事件监听。
 
 ### Added
 

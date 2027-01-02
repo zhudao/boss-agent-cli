@@ -989,7 +989,11 @@ class BrowserSession:
 			# HTTP URL 连接失败时，尝试从 /json/version 获取 WS URL。
 			# 仅对用户显式提供的 --cdp-url 用较长超时；默认 localhost:9222 自动探测
 			# 用短超时快速失败（无调试端口时避免白等 ~2s）。
-			if url.startswith("http"):
+			# 用与 _try_connect 相同的校验器判断 HTTP 候选：is_valid_cdp_http_url
+			# 经 urlsplit 大小写不敏感地接受 ``HTTP://``/``HTTPS://``，而
+			# startswith("http") 会让大写 scheme 跳过 /json/version 回退；畸形 URL
+			# 也由校验器吞掉，不会在 urlsplit 处抛 ValueError。
+			if is_valid_cdp_http_url(url):
 				probe_timeout = _CDP_PROBE_TIMEOUT if url == self._cdp_url else _CDP_AUTO_PROBE_TIMEOUT
 				ws = self._fetch_ws_url(url, timeout=probe_timeout)
 				if ws and self._try_connect(ws, explicit=explicit):
@@ -2151,17 +2155,26 @@ def _cdp_evaluate_in_chat_tab(cdp_http_url: str, script: str, arg: Any) -> Any:
 		deadline = time.monotonic() + (_EVALUATE_TIMEOUT_MS / 1000.0)
 		while time.monotonic() < deadline:
 			raw = ws.recv(timeout=max(0.1, deadline - time.monotonic()))
-			msg = _json.loads(raw)
-			if msg.get("id") != 1:
+			try:
+				msg = _json.loads(raw)
+			# 畸形或深嵌套 CDP 帧与无效 JSON 一样跳过，不能中断等待结果的循环。
+			except (ValueError, RecursionError):
+				continue
+			if not isinstance(msg, dict) or msg.get("id") != 1:
 				continue
 			err = msg.get("error")
 			if err:
 				raise RuntimeError("CDP Runtime.evaluate failed")
-			result = msg.get("result", {}).get("result", {})
+			result_obj = msg.get("result")
+			if not isinstance(result_obj, dict):
+				result_obj = {}
+			result = result_obj.get("result")
+			if not isinstance(result, dict):
+				result = {}
 			if "value" in result:
 				return result["value"]
 			# Exception in JS side
-			exc_details = msg.get("result", {}).get("exceptionDetails")
+			exc_details = result_obj.get("exceptionDetails")
 			if exc_details:
 				raise RuntimeError("JavaScript evaluation failed")
 			return result
@@ -2424,14 +2437,25 @@ def _cdp_evaluate_with_chat_events_in_chat_tab(
 			except TimeoutError:
 				continue
 
-			msg = _json.loads(raw)
+			try:
+				msg = _json.loads(raw)
+			# 畸形或深嵌套 CDP 帧与无效 JSON 一样跳过，不能中断事件监听循环。
+			except (ValueError, RecursionError):
+				continue
+			if not isinstance(msg, dict):
+				continue
 			msg_id = msg.get("id")
 			if msg_id == 2:
 				err = msg.get("error")
 				if err:
 					raise RuntimeError("CDP Runtime.evaluate failed")
-				result = msg.get("result", {}).get("result", {})
-				exc_details = msg.get("result", {}).get("exceptionDetails")
+				result_obj = msg.get("result")
+				if not isinstance(result_obj, dict):
+					result_obj = {}
+				result = result_obj.get("result")
+				if not isinstance(result, dict):
+					result = {}
+				exc_details = result_obj.get("exceptionDetails")
 				if exc_details:
 					raise RuntimeError("JavaScript evaluation failed")
 				eval_value = result.get("value", result)
@@ -2470,11 +2494,24 @@ def _cdp_evaluate_with_chat_events_in_chat_tab(
 
 def _cdp_http_endpoint(endpoint: str) -> str | None:
 	"""Convert a connected CDP endpoint to the HTTP base used by raw CDP calls."""
-	if endpoint.startswith("http://") or endpoint.startswith("https://"):
-		return endpoint.rstrip("/")
-	parsed = urlsplit(endpoint)
-	if parsed.scheme not in {"ws", "wss"} or not parsed.hostname:
+	if not isinstance(endpoint, str) or not endpoint:
 		return None
-	scheme = "https" if parsed.scheme == "wss" else "http"
-	port = f":{parsed.port}" if parsed.port is not None else ""
-	return f"{scheme}://{parsed.hostname}{port}"
+	try:
+		parsed = urlsplit(endpoint)
+		port = parsed.port
+	except ValueError:
+		# 畸形端口（非数字 / 越界）不是可复用的 CDP 端点。
+		return None
+	# urlsplit 会把 scheme 归一为小写；这里按同一口径比较，避免 ``HTTP://``
+	# 通过连接校验后却转换失败，导致共享 CDP 保护与裸 CDP 回退失效。
+	scheme = parsed.scheme.lower()
+	if scheme in {"http", "https"}:
+		return endpoint.rstrip("/")
+	if scheme not in {"ws", "wss"} or not parsed.hostname:
+		return None
+	http_scheme = "https" if scheme == "wss" else "http"
+	host = parsed.hostname
+	if ":" in host:
+		host = f"[{host}]"
+	port_text = f":{port}" if port is not None else ""
+	return f"{http_scheme}://{host}{port_text}"
